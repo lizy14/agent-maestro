@@ -74,6 +74,7 @@ suite("Extension Test Suite", () => {
         "agent-maestro.configureCodex",
         "agent-maestro.configureGrokBuild",
         "agent-maestro.configureGeminiCli",
+        "agent-maestro.configureWorkBuddy",
         "agent-maestro.selectFallbackModel",
         "agent-maestro.configureCopilotPromptCache",
       ];

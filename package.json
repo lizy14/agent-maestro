@@ -1,7 +1,7 @@
 {
   "name": "agent-maestro",
   "displayName": "Agent Maestro",
-  "description": "Turn VS Code into your compliant AI playground! With Agent Maestro, spin up Cline or Roo on demand and plug Claude Code, Codex, or Grok Build straight in through an OpenAI/Anthropic-compatible API.",
+  "description": "Turn VS Code into your compliant AI playground! With Agent Maestro, spin up Cline or Roo on demand and plug Claude Code, Codex, Gemini CLI, Grok Build, CodeBuddy / WorkBuddy, or DSH Desktop straight in through an OpenAI/Anthropic/Gemini-compatible API.",
   "version": "2.17.1",
   "icon": "assets/icons/icon.png",
   "publisher": "Joouis",
@@ -175,6 +175,11 @@
         "category": "Agent Maestro"
       },
       {
+        "command": "agent-maestro.configureDsh",
+        "title": "Configure DSH Settings",
+        "category": "Agent Maestro"
+      },
+      {
         "command": "agent-maestro.configureGrokBuild",
         "title": "Configure Grok Build Settings",
         "category": "Agent Maestro"
@@ -182,6 +187,11 @@
       {
         "command": "agent-maestro.configureGeminiCli",
         "title": "Configure Gemini CLI Settings",
+        "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.configureWorkBuddy",
+        "title": "Configure CodeBuddy / WorkBuddy Settings",
         "category": "Agent Maestro"
       },
       {

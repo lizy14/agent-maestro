@@ -2,13 +2,20 @@ import * as vscode from "vscode";
 
 import { readConfiguration } from "./config";
 import { logger } from "./logger";
+import {
+  isQualifiedModelId,
+  modelRouteId,
+  resolveQualifiedModel,
+} from "./modelIdentity";
 
 const SUPPORTED_VENDOR = "copilot";
 const warnedUnavailableFallbackModelIds = new Set<string>();
 
-async function selectSupportedModels(): Promise<vscode.LanguageModelChat[]> {
-  const allModels = await vscode.lm.selectChatModels();
-  const supported = allModels.filter((m) => m.vendor === SUPPORTED_VENDOR);
+async function selectSupportedModels(
+  snapshot?: vscode.LanguageModelChat[],
+): Promise<vscode.LanguageModelChat[]> {
+  const allModels = snapshot ?? (await vscode.lm.selectChatModels());
+  const supported = allModels;
 
   const col = (s: string, w: number) =>
     s.length > w ? s.slice(0, w - 3) + "..." : s.padEnd(w);
@@ -16,7 +23,7 @@ async function selectSupportedModels(): Promise<vscode.LanguageModelChat[]> {
   const header = `  ${col("Proxy", colW.proxy)} ${col("Name", colW.name)} ${col("ID", colW.id)} ${col("Vendor", colW.vendor)} ${col("MaxInputTokens", colW.tokens)}`;
   const divider = `  ${"-".repeat(colW.proxy)} ${"-".repeat(colW.name)} ${"-".repeat(colW.id)} ${"-".repeat(colW.vendor)} ${"-".repeat(colW.tokens)}`;
   const rows = allModels.map((m) => {
-    const eligible = m.vendor === SUPPORTED_VENDOR;
+    const eligible = true;
     return `  ${col(`[${eligible ? "x" : " "}]`, colW.proxy)} ${col(m.name, colW.name)} ${col(m.id, colW.id)} ${col(m.vendor, colW.vendor)} ${m.maxInputTokens}`;
   });
   logger.info(
@@ -48,7 +55,9 @@ class ChatModelsCache {
     return ChatModelsCache.instance;
   }
 
-  private startInitialization(): Promise<ChatModelsInitializationResult> {
+  private startInitialization(
+    snapshot?: vscode.LanguageModelChat[],
+  ): Promise<ChatModelsInitializationResult> {
     if (this.cachedModels.length > 0) {
       return Promise.resolve({ models: this.cachedModels });
     }
@@ -61,7 +70,7 @@ class ChatModelsCache {
     const runPromise = (async (): Promise<ChatModelsInitializationResult> => {
       try {
         logger.info("Initializing chat models cache...");
-        const models = await selectSupportedModels();
+        const models = await selectSupportedModels(snapshot);
         if (this.initializationRunId === runId) {
           this.cachedModels = models;
         }
@@ -101,9 +110,9 @@ class ChatModelsCache {
     return models;
   }
 
-  async refresh(): Promise<void> {
+  async refresh(snapshot?: vscode.LanguageModelChat[]): Promise<void> {
     this.invalidate();
-    await this.initialize();
+    await this.startInitialization(snapshot);
   }
 
   /**
@@ -137,11 +146,36 @@ class ChatModelsCache {
 
 export const chatModelsCache = ChatModelsCache.getInstance();
 
-const chatModelToQuickPickItem = (model: vscode.LanguageModelChat) => ({
+// `maxOutputTokens` and `capabilities` are present at runtime on Copilot
+// models but only added to the `LanguageModelChat` type in newer @types/vscode
+// versions. Read them defensively so we get the values when available without
+// breaking typecheck against older type definitions.
+//
+// Note on capability field names: the VS Code API type declarations use
+// `imageInput` and `toolCalling`, but Copilot's runtime exposes them as
+// `supportsImageToText` and `supportsToolCalling`. Include both variants so
+// we pick up the real values regardless of which provider is in use.
+type LanguageModelChatWithCapabilities = vscode.LanguageModelChat & {
+  maxOutputTokens?: number;
+  capabilities?: {
+    // VS Code API names
+    imageInput?: boolean;
+    toolCalling?: boolean | number;
+    // Copilot runtime names
+    supportsImageToText?: boolean;
+    supportsToolCalling?: boolean;
+  };
+};
+
+const chatModelToQuickPickItem = (
+  model: LanguageModelChatWithCapabilities,
+) => ({
   label: model.name,
   description: `${model.vendor} - ${model.id}`,
-  modelId: model.id,
+  modelId: modelRouteId(model),
   maxInputTokens: model.maxInputTokens,
+  maxOutputTokens: model.maxOutputTokens,
+  capabilities: model.capabilities,
 });
 
 const MAI_FAMILY_OR_ID_PATTERN = /^(?:.*[-_/])?mai(?:$|[-_/])/i;
@@ -222,7 +256,14 @@ export const getChatModelsQuickPickItems = async (
   options?: GetChatModelsOptions,
 ) => {
   // Get available models from cache first, fallback to direct API call
-  const allModels = await chatModelsCache.getChatModels();
+  const allModels = [
+    ...new Map(
+      (await chatModelsCache.getChatModels()).map((model) => [
+        modelRouteId(model),
+        model,
+      ]),
+    ).values(),
+  ];
   if (allModels.length === 0) {
     return [];
   }
@@ -230,12 +271,26 @@ export const getChatModelsQuickPickItems = async (
   const modelGroups = Object.fromEntries(
     MODEL_FAMILIES.map((entry) => [entry.id, [] as vscode.LanguageModelChat[]]),
   ) as Record<ModelFamily, vscode.LanguageModelChat[]>;
-  let recommendedModel: vscode.LanguageModelChat | null = null;
+  const recommendedId = options?.recommendedModelId;
+  const recommendedModel = recommendedId
+    ? allModels
+        .filter(
+          (model) =>
+            modelRouteId(model) === recommendedId ||
+            (!isQualifiedModelId(recommendedId) && model.id === recommendedId),
+        )
+        .sort(
+          (a, b) =>
+            Number(b.vendor === SUPPORTED_VENDOR) -
+              Number(a.vendor === SUPPORTED_VENDOR) ||
+            a.vendor.localeCompare(b.vendor) ||
+            modelRouteId(a).localeCompare(modelRouteId(b)),
+        )[0]
+    : undefined;
 
-  // Categorize models into families
+  // Only one provider route becomes the recommendation; colliding raw IDs remain selectable.
   for (const m of allModels) {
-    if (options?.recommendedModelId && m.id === options.recommendedModelId) {
-      recommendedModel = m;
+    if (m === recommendedModel) {
       continue;
     }
 
@@ -444,9 +499,8 @@ function findBestMatch(
  * 3. Configured fallback model
  * 4. Fallback to "auto" or first available model
  *
- * Note: We don't refresh the cache if a model isn't found because vscode.lm.selectChatModels()
- * doesn't update dynamically when network state changes - the VS Code API returns the same
- * cached results regardless of VPN/network changes during the session.
+ * Model registration events refresh the cache. Requests do not trigger discovery.
+ * Qualified vendor routes require exact matches; legacy fuzzy routing stays Copilot-only.
  */
 /**
  * Whether `sendRequest` failed because the handle points at a model ID VS Code
@@ -471,19 +525,47 @@ export function isStaleModelHandleError(error: unknown): boolean {
 export const getChatModelClient = async (modelId: string) => {
   const models = await chatModelsCache.getChatModels();
 
-  let client = models.find((model) => model.id === modelId);
+  if (isQualifiedModelId(modelId)) {
+    const qualified = resolveQualifiedModel(modelId, models);
+    return qualified
+      ? { client: qualified }
+      : {
+          error: {
+            error: {
+              message: `Qualified VS Code model '${modelId}' is unavailable`,
+              type: "invalid_request_error",
+            },
+          },
+        };
+  }
+  const matches = models.filter((model) => model.id === modelId);
+  let client = matches.find((model) => model.vendor === SUPPORTED_VENDOR);
+  if (!client && new Set(matches.map((model) => model.vendor)).size > 1) {
+    return {
+      error: {
+        error: {
+          message: `Model '${modelId}' is ambiguous; use its qualified VS Code route ID`,
+          type: "invalid_request_error",
+        },
+      },
+    };
+  }
+  client ??= matches[0];
   if (client) {
     return { client };
   }
 
-  const fuzzyMatch = findBestMatch(modelId, models);
+  const fuzzyMatch = findBestMatch(
+    modelId,
+    models.filter((model) => model.vendor === SUPPORTED_VENDOR),
+  );
   if (fuzzyMatch) {
     return { client: fuzzyMatch };
   }
 
   const fallbackModelId = readConfiguration().fallbackModelId.trim();
   if (fallbackModelId) {
-    client = models.find((model) => model.id === fallbackModelId);
+    client = models.find((model) => modelRouteId(model) === fallbackModelId);
     if (client) {
       warnedUnavailableFallbackModelIds.delete(fallbackModelId);
       logger.info(
