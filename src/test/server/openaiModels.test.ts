@@ -133,7 +133,7 @@ suite("OpenAI Model Discovery Test Suite", () => {
     assert.strictEqual(queries, 2);
   });
 
-  test("exposes only copilot-vendor models from the shared cache", async () => {
+  test("exposes models from all vendors from the shared cache (fork model-identity behavior)", async () => {
     vscode.lm.selectChatModels = async () => [
       mockModel("claude-test"),
       { ...mockModel("private-model"), vendor: "custom" },
@@ -145,6 +145,12 @@ suite("OpenAI Model Discovery Test Suite", () => {
     assert.deepStrictEqual(listed.data, [
       {
         id: "claude-test",
+        object: "model",
+        created: 0,
+        owned_by: "copilot",
+      },
+      {
+        id: "private-model",
         object: "model",
         created: 0,
         owned_by: "copilot",

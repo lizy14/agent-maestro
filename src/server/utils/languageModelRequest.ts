@@ -7,7 +7,7 @@ import {
   isStaleModelHandleError,
   withCopilotConfiguration,
 } from "../../utils/chatModels";
-import { sendTrackedRequest } from "../usage/tracker";
+import { sendTrackedRequest } from "../../usage/tracker";
 import { logger } from "../../utils/logger";
 import type { LanguageModelRequestLifecycle } from "./languageModelRequestLifecycle";
 

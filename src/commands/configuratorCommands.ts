@@ -5,7 +5,15 @@ import { parse, stringify } from "smol-toml";
 import * as vscode from "vscode";
 
 import { ProxyServer } from "../server/ProxyServer";
-import { getChatModelsQuickPickItems } from "../utils/chatModels";
+import {
+  mergeBuddySettings,
+  readBuddySettings,
+  writeBuddySettings,
+} from "../utils/buddySettings";
+import {
+  chatModelsCache,
+  getChatModelsQuickPickItems,
+} from "../utils/chatModels";
 import { withClaudeCode1mSuffix } from "../utils/claude";
 import {
   ensureClaudeConfigExists,
@@ -31,11 +39,27 @@ import {
   buildGrokBuildConfig,
   getGrokBuildConfigPath,
 } from "../utils/grokBuildConfig";
+import {
+  modelToDshConfig,
+  rememberCatalogTargets,
+} from "../utils/modelCatalogs";
+import { modelDisplayName, modelRouteId } from "../utils/modelIdentity";
 import { logger } from "../utils/logger";
 import { updateEnvFile } from "../utils/updateEnvFile";
 import { createCommandHandler } from "./commandHandler";
 
 const LOOPBACK_HOST = "127.0.0.1";
+const AGENT_MAESTRO_NAME_SUFFIX = " (Agent Maestro)";
+
+function withAgentMaestroSuffix(name?: string): string | undefined {
+  if (!name) {
+    return name;
+  }
+
+  return name.endsWith(AGENT_MAESTRO_NAME_SUFFIX)
+    ? name
+    : `${name}${AGENT_MAESTRO_NAME_SUFFIX}`;
+}
 
 function writeGrokBuildConfig(
   configPath: string,
@@ -926,5 +950,209 @@ export function registerConfiguratorCommands(
     ),
   ];
 
+    vscode.commands.registerCommand(
+      "agent-maestro.configureWorkBuddy",
+      createCommandHandler(async () => {
+        const workspaceRoot =
+          vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+
+        const settingsType = await vscode.window.showQuickPick(
+          [
+            {
+              label: "User Settings",
+              description:
+                "Personal global settings for all projects (~/.codebuddy/models.json)",
+            },
+            {
+              label: "Project Settings",
+              description:
+                "Project settings in source control (<workspace>/.codebuddy/models.json)",
+            },
+          ],
+          {
+            title: "Configure CodeBuddy / WorkBuddy Settings",
+            placeHolder:
+              "Choose where to save CodeBuddy / WorkBuddy model settings",
+          },
+        );
+
+        if (!settingsType) {
+          return;
+        }
+
+        // WorkBuddy/CodeBuddy read model config from `.codebuddy/models.json` and
+        // `.workbuddy/models.json`. Write to both so either product picks it up.
+        let configDirs: string[];
+        if (settingsType.label === "User Settings") {
+          configDirs = [
+            path.join(os.homedir(), ".codebuddy"),
+            path.join(os.homedir(), ".workbuddy"),
+          ];
+        } else {
+          if (!workspaceRoot) {
+            vscode.window.showErrorMessage(
+              "No workspace folder found. Please open a workspace to configure project CodeBuddy / WorkBuddy settings.",
+            );
+            return;
+          }
+          configDirs = [
+            path.join(workspaceRoot, ".codebuddy"),
+            path.join(workspaceRoot, ".workbuddy"),
+          ];
+        }
+        const workBuddyModelsPaths = configDirs.map((dir) =>
+          path.join(dir, "models.json"),
+        );
+        const snapshots = workBuddyModelsPaths.map(readBuddySettings);
+        for (const snapshot of snapshots) {
+          if (snapshot.original === undefined) {
+            continue;
+          }
+          const answer = await vscode.window.showQuickPick(["Yes", "No"], {
+            title: "Existing CodeBuddy / WorkBuddy settings",
+            placeHolder: `Merge Maestro models into ${snapshot.path}? Existing custom models, keys and whitelists are preserved.`,
+          });
+          if (answer !== "Yes") {
+            return;
+          }
+        }
+
+        const modelOptions = await getChatModelsQuickPickItems({
+          recommendedModelId: "gpt-5.5",
+          priorityFamily: "openai",
+        });
+
+        if (modelOptions.length === 0) {
+          vscode.window.showErrorMessage(
+            "No available chat model provided by VS Code LM API.",
+          );
+          return;
+        }
+
+        // QuickPick includes separator items with empty modelId; keep only actual models.
+        // The separator variant of the union doesn't carry capability fields, so
+        // extract via a typed map after filtering.
+        const availableModelItems = modelOptions
+          .filter(
+            (
+              model,
+            ): model is typeof model & {
+              maxOutputTokens?: number;
+              capabilities?: {
+                imageInput?: boolean;
+                toolCalling?: boolean | number;
+                supportsImageToText?: boolean;
+                supportsToolCalling?: boolean;
+              };
+            } => model.modelId.length > 0,
+          )
+          .map((model) => ({
+            modelId: model.modelId,
+            label: (() => {
+              const runtime = chatModelsCache
+                .getCachedModels()
+                .find((candidate) => modelRouteId(candidate) === model.modelId);
+              return runtime ? modelDisplayName(runtime) : model.label;
+            })(),
+            maxInputTokens: model.maxInputTokens,
+            maxOutputTokens: model.maxOutputTokens,
+            capabilities: model.capabilities,
+          }));
+
+        if (availableModelItems.length === 0) {
+          vscode.window.showErrorMessage(
+            "No proxy-eligible chat model provided by VS Code LM API.",
+          );
+          return;
+        }
+
+        const proxyPort = proxy.getStatus().port;
+        const updatedModelsWithSuffixedNames = availableModelItems.map(
+          (model) => {
+            // Copilot exposes image support as `supportsImageToText`; the VS
+            // Code API type declares `imageInput`. Check both. Return
+            // `undefined` when neither is reported so we can fall back to the
+            // existing value or a default below.
+            const imageInputCap = model.capabilities?.imageInput;
+            const imageToTextCap = model.capabilities?.supportsImageToText;
+            const imageSupported =
+              imageInputCap !== undefined || imageToTextCap !== undefined
+                ? imageInputCap === true || imageToTextCap === true
+                : undefined;
+            // Tool calling: Copilot uses `supportsToolCalling` (boolean), the
+            // VS Code API type uses `toolCalling` (boolean | number).
+            const toolCallingCap = model.capabilities?.toolCalling;
+            const supportsToolCallingCap =
+              model.capabilities?.supportsToolCalling;
+            const toolCallingSupported =
+              toolCallingCap !== undefined
+                ? toolCallingCap !== false && toolCallingCap !== 0
+                : supportsToolCallingCap !== undefined
+                  ? supportsToolCallingCap === true
+                  : undefined;
+            return {
+              id: model.modelId,
+              name: withAgentMaestroSuffix(model.label),
+              vendor: "OpenAI",
+              apiKey: "Powered by Agent Maestro",
+              ...(model.maxInputTokens
+                ? { maxInputTokens: model.maxInputTokens }
+                : {}),
+              ...(model.maxOutputTokens
+                ? { maxOutputTokens: model.maxOutputTokens }
+                : {}),
+              url: `http://${LOOPBACK_HOST}:${proxyPort}/api/openai/v1/chat/completions`,
+              ...(toolCallingSupported !== undefined
+                ? { supportsToolCall: toolCallingSupported }
+                : {}),
+              ...(imageSupported !== undefined
+                ? { supportsImages: imageSupported }
+                : {}),
+            };
+          },
+        );
+        let updated = 0;
+        const failures: string[] = [];
+        for (const snapshot of snapshots) {
+          try {
+            const settings = mergeBuddySettings(
+              snapshot.settings,
+              updatedModelsWithSuffixedNames,
+            );
+            if (
+              vscode.workspace.textDocuments.some(
+                (document) =>
+                  document.isDirty &&
+                  document.uri.fsPath.toLowerCase() ===
+                    snapshot.path.toLowerCase(),
+              )
+            ) {
+              throw new Error("Unsaved settings changes are open in an editor");
+            }
+            if (writeBuddySettings(snapshot, settings)) {
+              updated++;
+            }
+          } catch (error) {
+            failures.push(`${snapshot.path}: ${String(error)}`);
+          }
+        }
+        if (failures.length) {
+          vscode.window.showWarningMessage(
+            `Updated ${updated} CodeBuddy / WorkBuddy file(s); skipped ${failures.length}: ${failures.join("; ")}`,
+          );
+        } else {
+          vscode.window.showInformationMessage(
+            `CodeBuddy / WorkBuddy setup completed: ${updated} file(s) changed. Custom models, unavailable entries and per-file settings were retained. Existing availableModels whitelists are unchanged; edit them explicitly if you want new models visible.`,
+          );
+        }
+        await rememberCatalogTargets(
+          context,
+          workBuddyModelsPaths.map((filePath) => ({
+            path: filePath,
+            kind: "workbuddy" as const,
+          })),
+        );
+      }, "Failed to configure CodeBuddy / WorkBuddy settings"),
+    ),
   context.subscriptions.push(...disposables);
 }

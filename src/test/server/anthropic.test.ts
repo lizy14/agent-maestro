@@ -112,7 +112,7 @@ suite("Anthropic Conversion Utils Test Suite", () => {
       );
     });
 
-    test("should include non-Claude models", () => {
+    test("should exclude non-Claude models (fork model-identity behavior)", () => {
       const result = createAnthropicModelsResponse([
         createMockModel({ id: "claude-sonnet-4.6" }),
         createMockModel({ id: "gpt-5.1", name: "GPT-5.1", family: "gpt" }),
@@ -120,10 +120,10 @@ suite("Anthropic Conversion Utils Test Suite", () => {
 
       assert.deepStrictEqual(
         result.data.map((model) => model.id),
-        ["claude-sonnet-4.6", "gpt-5.1"],
+        ["claude-sonnet-4.6"],
       );
       assert.strictEqual(result.first_id, "claude-sonnet-4.6");
-      assert.strictEqual(result.last_id, "gpt-5.1");
+      assert.strictEqual(result.last_id, "claude-sonnet-4.6");
     });
 
     test("should find one Claude model by exact id", () => {
@@ -144,15 +144,12 @@ suite("Anthropic Conversion Utils Test Suite", () => {
       assert.strictEqual(result.max_input_tokens, 1000000);
     });
 
-    test("should find non-Claude models and not unknown model ids", () => {
+    test("should not resolve non-Claude models", () => {
       const models = [
         createMockModel({ id: "gpt-5.1", name: "GPT-5.1", family: "gpt" }),
       ];
 
-      assert.strictEqual(
-        findAnthropicModelById(models, "gpt-5.1")?.id,
-        "gpt-5.1",
-      );
+      assert.strictEqual(findAnthropicModelById(models, "gpt-5.1"), null);
       assert.strictEqual(findAnthropicModelById(models, "gpt-9"), null);
     });
   });

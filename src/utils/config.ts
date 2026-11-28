@@ -8,6 +8,8 @@ export interface AgentMaestroConfiguration {
   allowOutsideWorkspaceAccess: boolean;
   fallbackModelId: string;
   suppressNoClaudeModelsWarning: boolean;
+  proxyServerCorsOrigins: string[];
+  mcpServerCorsOrigins: string[];
 }
 
 /**
@@ -20,6 +22,8 @@ export const CONFIG_KEYS = {
   MCP_SERVER_PORT: "agent-maestro.mcpServerPort",
   ALLOW_OUTSIDE_WORKSPACE_ACCESS: "agent-maestro.allowOutsideWorkspaceAccess",
   FALLBACK_MODEL_ID: "agent-maestro.fallbackModelId",
+  PROXY_SERVER_CORS_ORIGINS: "agent-maestro.proxyServerCorsOrigins",
+  MCP_SERVER_CORS_ORIGINS: "agent-maestro.mcpServerCorsOrigins",
   SUPPRESS_NO_CLAUDE_MODELS_WARNING:
     "agent-maestro.suppressNoClaudeModelsWarning",
 } as const;
@@ -35,6 +39,8 @@ export const DEFAULT_CONFIG: AgentMaestroConfiguration = {
   allowOutsideWorkspaceAccess: false,
   fallbackModelId: "",
   suppressNoClaudeModelsWarning: false,
+  proxyServerCorsOrigins: [],
+  mcpServerCorsOrigins: [],
 };
 
 /**
