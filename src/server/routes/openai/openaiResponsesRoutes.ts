@@ -9,6 +9,7 @@ import {
 } from "openai/resources/responses/responses";
 import * as vscode from "vscode";
 
+import { sendTrackedRequest } from "../../../usage/tracker";
 import {
   getChatModelClient,
   getCopilotModelConfiguration,

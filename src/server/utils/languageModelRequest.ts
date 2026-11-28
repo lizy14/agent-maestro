@@ -7,6 +7,7 @@ import {
   isStaleModelHandleError,
   withCopilotConfiguration,
 } from "../../utils/chatModels";
+import { sendTrackedRequest } from "../usage/tracker";
 import { logger } from "../../utils/logger";
 import type { LanguageModelRequestLifecycle } from "./languageModelRequestLifecycle";
 
@@ -77,7 +78,8 @@ async function sendWithStaleModelRetry({
   const send = async (
     lmClient: vscode.LanguageModelChat,
   ): Promise<SentLanguageModelRequest> => ({
-    response: await lmClient.sendRequest(
+    response: await sendTrackedRequest(
+      lmClient,
       messages,
       copilotConfiguration === false
         ? options

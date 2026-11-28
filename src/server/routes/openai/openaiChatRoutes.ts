@@ -4,6 +4,7 @@ import { streamSSE } from "hono/streaming";
 import OpenAI from "openai";
 import * as vscode from "vscode";
 
+import { sendTrackedRequest } from "../../../usage/tracker";
 import {
   getChatModelClient,
   getCopilotModelConfiguration,

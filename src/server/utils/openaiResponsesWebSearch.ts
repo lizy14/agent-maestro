@@ -7,6 +7,7 @@ import {
 } from "openai/resources/responses/responses";
 import * as vscode from "vscode";
 
+import { sendTrackedRequest } from "../../usage/tracker";
 import { logger } from "../../utils/logger";
 import {
   MAX_WEB_SEARCH_RESULTS,

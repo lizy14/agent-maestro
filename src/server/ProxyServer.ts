@@ -4,6 +4,7 @@ import { compress } from "hono/compress";
 import * as vscode from "vscode";
 
 import { ExtensionController } from "../core/controller";
+import { usageMiddleware } from "../usage/tracker";
 import { DEFAULT_CONFIG, readConfiguration } from "../utils/config";
 import {
   ADMIN_API_KEY_SECRET_KEY,
@@ -122,6 +123,8 @@ export class ProxyServer {
     this.app.use("/api/gemini/*", createGeminiAuthMiddleware(getApiKeys));
     this.app.use("/api/v1/*", createAdminAuthMiddleware(getApiKeys));
     this.app.use("/openapi.json", createAdminAuthMiddleware(getApiKeys));
+
+    this.app.use("*", usageMiddleware());
 
     // Register routes under the /api/v1 namespace
     this.app.route("/api/v1", this.getApiV1Routes());
