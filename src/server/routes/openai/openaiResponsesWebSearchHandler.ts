@@ -16,6 +16,7 @@ import {
   OpenAIResponsesEnvelope,
   OpenAIResponsesStatus,
   OutputItem,
+  ProviderReasoningError,
   ResponseSSEWriter,
   buildOpenAIResponsesEnvelope,
   closeMessageOutputItem,
@@ -26,6 +27,8 @@ import {
   writeCustomToolCallOutputItem,
   writeFunctionToolCallOutputItem,
   writeMessageOutputTextDelta,
+  writeReasoningOutputItem,
+  writeToolSearchCallOutputItem,
 } from "../../utils/openaiResponses";
 import {
   OpenAIResponsesSearchLoopCallbacks,
@@ -109,7 +112,6 @@ export async function handleOpenAIResponsesWebSearch({
       lifecycle,
       maxOutputTokens,
       providerTimeoutMs,
-      preserveLegacyNonStreamingOutput: !shouldStream,
       callbacks,
     });
 
@@ -265,6 +267,15 @@ export async function handleOpenAIResponsesWebSearch({
               continue;
             }
 
+            if (item.type === "tool_search_call") {
+              await writeToolSearchCallOutputItem(
+                writeSSE,
+                item,
+                outputIndex++,
+                sequenceNumberRef,
+              );
+              continue;
+            }
             if (item.type === "custom_tool_call") {
               await writeCustomToolCallOutputItem(
                 writeSSE,
@@ -273,6 +284,15 @@ export async function handleOpenAIResponsesWebSearch({
                 sequenceNumberRef,
               );
               outputIndex++;
+              continue;
+            }
+            if (item.type === "reasoning") {
+              await writeReasoningOutputItem(
+                writeSSE,
+                item,
+                outputIndex++,
+                sequenceNumberRef,
+              );
               continue;
             }
 
@@ -324,7 +344,9 @@ export async function handleOpenAIResponsesWebSearch({
               code:
                 error instanceof LanguageModelRequestTimeoutError
                   ? "request_timeout"
-                  : "server_error",
+                  : error instanceof ProviderReasoningError
+                    ? error.code
+                    : "server_error",
               message: error instanceof Error ? error.message : String(error),
             }),
           }),

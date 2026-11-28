@@ -59,8 +59,8 @@ importers:
         specifier: 20.x
         version: 20.17.57
       "@types/vscode":
-        specifier: ^1.120.0
-        version: 1.120.0
+        specifier: ^1.140.0
+        version: 1.140.0
       "@typescript-eslint/eslint-plugin":
         specifier: ^8.31.1
         version: 8.33.0(@typescript-eslint/parser@8.33.0(eslint@9.28.0(supports-color@8.1.1))(supports-color@8.1.1)(typescript@5.8.3))(eslint@9.28.0(supports-color@8.1.1))(supports-color@8.1.1)(typescript@5.8.3)
@@ -71,8 +71,8 @@ importers:
         specifier: ^0.0.10
         version: 0.0.10
       "@vscode/test-electron":
-        specifier: ^2.5.2
-        version: 2.5.2(supports-color@8.1.1)
+        specifier: ^3.1.0
+        version: 3.1.0(supports-color@8.1.1)
       "@vscode/vsce":
         specifier: ^3.7.0
         version: 3.7.0(supports-color@8.1.1)
@@ -1252,10 +1252,10 @@ packages:
         integrity: sha512-kRz0VEkJqWLf1LLVN4pT1cg1Z9wAuvI6L97V3m2f5B76Tg8d413ddvLBPTEHAZJlnn4XSvu0FkZtViCQGVyrXQ==,
       }
 
-  "@types/vscode@1.120.0":
+  "@types/vscode@1.140.0":
     resolution:
       {
-        integrity: sha512-feaT4Rst+FkTch5zz/ZbNCxoIvo55YU80Be2kiL7OJcod4+CUYf2lUBPdIJzozNnSEMq1VRTGrWEcCGFB3fBmA==,
+        integrity: sha512-KAB5RBZIgnUhpp4mKsVJPPHLOQKu6WtGy2xpfWjaajEXO4xIIC+UESAXLiQ9ewx6QD1uBmvC/S8BJzkbvv4bRA==,
       }
 
   "@typescript-eslint/eslint-plugin@8.33.0":
@@ -1360,12 +1360,12 @@ packages:
     engines: { node: ">=18" }
     hasBin: true
 
-  "@vscode/test-electron@2.5.2":
+  "@vscode/test-electron@3.1.0":
     resolution:
       {
-        integrity: sha512-8ukpxv4wYe0iWMRQU18jhzJOHkeGKbnw7xWRX3Zw1WJA4cEKbHcmmLPdPrPtL6rhDcrlCZN+xKRpv09n4gRHYg==,
+        integrity: sha512-CRqv5u+YYoseuNVJ6Tyo4k0sF0mx4qnKMihRB0PjsUF8Dc0WKtCXo6CNL6nWWm5esfFQsQA/pejMj4ZbpJVLTw==,
       }
-    engines: { node: ">=16" }
+    engines: { node: ">=22" }
 
   "@vscode/vsce-sign-alpine-arm64@2.0.5":
     resolution:
@@ -6818,7 +6818,7 @@ snapshots:
 
   "@types/sarif@2.1.7": {}
 
-  "@types/vscode@1.120.0": {}
+  "@types/vscode@1.140.0": {}
 
   "@typescript-eslint/eslint-plugin@8.33.0(@typescript-eslint/parser@8.33.0(eslint@9.28.0(supports-color@8.1.1))(supports-color@8.1.1)(typescript@5.8.3))(eslint@9.28.0(supports-color@8.1.1))(supports-color@8.1.1)(typescript@5.8.3)":
     dependencies:
@@ -6932,7 +6932,7 @@ snapshots:
       supports-color: 9.4.0
       yargs: 17.7.2
 
-  "@vscode/test-electron@2.5.2(supports-color@8.1.1)":
+  "@vscode/test-electron@3.1.0(supports-color@8.1.1)":
     dependencies:
       http-proxy-agent: 7.0.2(supports-color@8.1.1)
       https-proxy-agent: 7.0.6(supports-color@8.1.1)

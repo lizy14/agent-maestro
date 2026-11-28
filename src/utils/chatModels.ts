@@ -34,11 +34,17 @@ async function selectSupportedModels(
   return supported;
 }
 
+interface ChatModelsInitializationResult {
+  models: vscode.LanguageModelChat[];
+  error?: Error;
+}
+
 class ChatModelsCache {
   private static instance: ChatModelsCache;
   private cachedModels: vscode.LanguageModelChat[] = [];
-  private initializationPromise: Promise<void> | null = null;
-  private hasShownNoClaudeWarning = false;
+  private initializationPromise: Promise<ChatModelsInitializationResult> | null =
+    null;
+  private initializationRunId = 0;
 
   private constructor() {}
 
@@ -49,72 +55,88 @@ class ChatModelsCache {
     return ChatModelsCache.instance;
   }
 
-  async initialize(): Promise<void> {
+  private startInitialization(
+    snapshot?: vscode.LanguageModelChat[],
+  ): Promise<ChatModelsInitializationResult> {
     if (this.cachedModels.length > 0) {
-      return;
+      return Promise.resolve({ models: this.cachedModels });
     }
 
     if (this.initializationPromise) {
       return this.initializationPromise;
     }
 
-    this.initializationPromise = (async () => {
+    const runId = ++this.initializationRunId;
+    const runPromise = (async (): Promise<ChatModelsInitializationResult> => {
       try {
         logger.info("Initializing chat models cache...");
-        this.cachedModels = await selectSupportedModels();
-
-        // Check for Claude models availability and show warning once if none found
-        if (this.cachedModels.length > 0 && !this.hasShownNoClaudeWarning) {
-          const hasClaudeModels = this.cachedModels.some((m) =>
-            m.id.toLowerCase().includes("claude"),
-          );
-          if (!hasClaudeModels) {
-            this.hasShownNoClaudeWarning = true;
-            vscode.window.showWarningMessage(
-              "No Claude models found. Please check your network or VPN settings.",
-            );
-          }
+        const models = await selectSupportedModels(snapshot);
+        if (this.initializationRunId === runId) {
+          this.cachedModels = models;
         }
+        return { models };
       } catch (error) {
+        const initError =
+          error instanceof Error
+            ? error
+            : new Error("Failed to discover Copilot models", { cause: error });
         logger.error("Failed to initialize chat models cache:", error);
-        this.cachedModels = [];
+        if (this.initializationRunId === runId) {
+          this.cachedModels = [];
+        }
+        return { models: [], error: initError };
       } finally {
-        this.initializationPromise = null;
+        if (this.initializationRunId === runId) {
+          this.initializationPromise = null;
+        }
       }
     })();
 
-    return this.initializationPromise;
+    this.initializationPromise = runPromise;
+    return runPromise;
   }
 
-  async getChatModels(): Promise<vscode.LanguageModelChat[]> {
-    if (this.initializationPromise) {
-      await this.initializationPromise;
-    }
-    if (this.cachedModels.length > 0) {
-      return this.cachedModels;
-    }
+  async initialize(): Promise<void> {
+    await this.startInitialization();
+  }
 
-    await this.initialize();
-    return this.cachedModels;
+  async getChatModels(
+    options: { throwOnError?: boolean } = {},
+  ): Promise<vscode.LanguageModelChat[]> {
+    const { models, error } = await this.startInitialization();
+    if (options.throwOnError && error) {
+      throw error;
+    }
+    return models;
   }
 
   async refresh(snapshot?: vscode.LanguageModelChat[]): Promise<void> {
-    if (this.initializationPromise) {
-      await this.initializationPromise;
-      if (snapshot === undefined) {
-        return;
-      }
-      this.cachedModels = await selectSupportedModels(snapshot);
-      return;
-    }
-    this.initializationPromise = (async () => {
-      try {
-        this.cachedModels = await selectSupportedModels(snapshot);
-      } finally {
-        this.initializationPromise = null;
-      }
-    })();
-    await this.initializationPromise;
+    this.invalidate();
+    await this.startInitialization(snapshot);
+  }
+
+  /**
+   * Drops cached model handles so the next lookup re-queries VS Code. Each
+   * handle captures the internal model ID that existed at discovery time; if
+   * VS Code later re-registers the model under another ID, the old handle
+   * fails with "Chat provider ... is not registered".
+   */
+  invalidate(): void {
+    this.initializationRunId++;
+    this.cachedModels = [];
+    this.initializationPromise = null;
+  }
+
+  /**
+   * Per the `selectChatModels` contract, handles must be re-queried after
+   * `onDidChangeChatModels`. Only invalidate here: enumerating inside the
+   * listener could feed back into further change events.
+   */
+  watchModelChanges(): vscode.Disposable {
+    return vscode.lm.onDidChangeChatModels(() => {
+      logger.info("VS Code chat models changed; dropping cached model handles");
+      this.invalidate();
+    });
   }
 
   getCachedModels(): vscode.LanguageModelChat[] {
@@ -156,38 +178,78 @@ const chatModelToQuickPickItem = (
   capabilities: model.capabilities,
 });
 
-export type ModelFamily = "claude" | "gemini" | "openai" | "other";
+const MAI_FAMILY_OR_ID_PATTERN = /^(?:.*[-_/])?mai(?:$|[-_/])/i;
+
+const MODEL_FAMILIES = [
+  {
+    id: "claude",
+    label: "Claude",
+    matches: (model: vscode.LanguageModelChat) =>
+      model.family.toLowerCase().includes("claude"),
+  },
+  {
+    id: "openai",
+    label: "OpenAI",
+    matches: (model: vscode.LanguageModelChat) =>
+      model.family.toLowerCase().includes("gpt"),
+  },
+  {
+    id: "gemini",
+    label: "Gemini",
+    matches: (model: vscode.LanguageModelChat) =>
+      model.family.toLowerCase().includes("gemini"),
+  },
+  {
+    id: "grok",
+    label: "Grok",
+    matches: (model: vscode.LanguageModelChat) =>
+      model.family.toLowerCase().includes("grok"),
+  },
+  {
+    id: "mai",
+    label: "MAI",
+    // Copilot currently reports prompt-slot family names (e.g. vscModelF) on mai-* IDs.
+    matches: (model: vscode.LanguageModelChat) =>
+      MAI_FAMILY_OR_ID_PATTERN.test(model.family) ||
+      MAI_FAMILY_OR_ID_PATTERN.test(model.id),
+  },
+  {
+    id: "other",
+    label: "Other",
+    matches: () => true,
+  },
+] as const;
+
+export type ModelFamily = (typeof MODEL_FAMILIES)[number]["id"];
+type PriorityModelFamily = Exclude<ModelFamily, "other">;
 
 export interface GetChatModelsOptions {
   recommendedModelId?: string;
-  priorityFamily?: "claude" | "gemini" | "openai";
+  priorityFamily?: PriorityModelFamily;
 }
 
 function getFamilyOrder(
-  priorityFamily?: "claude" | "gemini" | "openai",
-): ModelFamily[] {
-  const defaultOrder: ModelFamily[] = ["claude", "openai", "gemini", "other"];
-
+  priorityFamily?: PriorityModelFamily,
+): (typeof MODEL_FAMILIES)[number][] {
   if (!priorityFamily) {
-    return defaultOrder;
+    return [...MODEL_FAMILIES];
+  }
+
+  const prioritized = MODEL_FAMILIES.find(
+    (entry) => entry.id === priorityFamily,
+  );
+  if (!prioritized) {
+    return [...MODEL_FAMILIES];
   }
 
   // Move priority family to front, but keep "other" always at the end
   return [
-    priorityFamily,
-    ...defaultOrder.filter((f) => f !== priorityFamily && f !== "other"),
-    "other",
+    prioritized,
+    ...MODEL_FAMILIES.filter(
+      (entry) => entry.id !== priorityFamily && entry.id !== "other",
+    ),
+    MODEL_FAMILIES[MODEL_FAMILIES.length - 1],
   ];
-}
-
-function getFamilyLabel(family: ModelFamily): string {
-  const labels: Record<ModelFamily, string> = {
-    claude: "Claude",
-    openai: "OpenAI",
-    gemini: "Gemini",
-    other: "Other",
-  };
-  return labels[family];
 }
 
 export const getChatModelsQuickPickItems = async (
@@ -206,12 +268,9 @@ export const getChatModelsQuickPickItems = async (
     return [];
   }
 
-  const modelGroups: Record<ModelFamily, vscode.LanguageModelChat[]> = {
-    claude: [],
-    gemini: [],
-    openai: [],
-    other: [],
-  };
+  const modelGroups = Object.fromEntries(
+    MODEL_FAMILIES.map((entry) => [entry.id, [] as vscode.LanguageModelChat[]]),
+  ) as Record<ModelFamily, vscode.LanguageModelChat[]>;
   const recommendedId = options?.recommendedModelId;
   const recommendedModel = recommendedId
     ? allModels
@@ -233,15 +292,13 @@ export const getChatModelsQuickPickItems = async (
   for (const m of allModels) {
     if (m === recommendedModel) {
       continue;
-    } else if (m.family.includes("claude")) {
-      modelGroups.claude.push(m);
-    } else if (m.family.includes("gemini")) {
-      modelGroups.gemini.push(m);
-    } else if (m.family.includes("gpt")) {
-      modelGroups.openai.push(m);
-    } else {
-      modelGroups.other.push(m);
     }
+
+    // Copilot reports the routed model's family on "auto", so match by ID instead.
+    const matchedFamily =
+      (m.id !== "auto" && MODEL_FAMILIES.find((entry) => entry.matches(m))) ||
+      MODEL_FAMILIES[MODEL_FAMILIES.length - 1];
+    modelGroups[matchedFamily.id].push(m);
   }
 
   const modelOptions = [];
@@ -266,7 +323,7 @@ export const getChatModelsQuickPickItems = async (
   const familyOrder = getFamilyOrder(options?.priorityFamily);
 
   for (const family of familyOrder) {
-    const models = modelGroups[family];
+    const models = modelGroups[family.id];
     if (models.length > 0) {
       models.sort((a, b) =>
         b.name.localeCompare(a.name, undefined, { numeric: true }),
@@ -274,7 +331,7 @@ export const getChatModelsQuickPickItems = async (
       modelOptions.push(
         {
           kind: vscode.QuickPickItemKind.Separator,
-          label: getFamilyLabel(family),
+          label: family.label,
           modelId: "",
           maxInputTokens: 0,
         },
@@ -445,6 +502,26 @@ function findBestMatch(
  * Model registration events refresh the cache. Requests do not trigger discovery.
  * Qualified vendor routes require exact matches; legacy fuzzy routing stays Copilot-only.
  */
+/**
+ * Whether `sendRequest` failed because the handle points at a model ID VS Code
+ * no longer knows, rather than because of auth, quota, or the network.
+ *
+ * Both checks mirror upstream VS Code: the extension host throws
+ * `LanguageModelError.NotFound` when its own entry is gone, while the main
+ * thread throws a plain `Error` when only its model cache dropped the ID
+ * (`languageModels.ts` `sendChatRequest`). The second case is what stale
+ * handles hit after Copilot re-registers models during startup.
+ */
+export function isStaleModelHandleError(error: unknown): boolean {
+  if (error instanceof vscode.LanguageModelError) {
+    return error.code === vscode.LanguageModelError.NotFound.name;
+  }
+  return (
+    error instanceof Error &&
+    /^Chat provider for model .+ is not registered\.?$/.test(error.message)
+  );
+}
+
 export const getChatModelClient = async (modelId: string) => {
   const models = await chatModelsCache.getChatModels();
 

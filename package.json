@@ -1,16 +1,16 @@
 {
   "name": "agent-maestro",
   "displayName": "Agent Maestro",
-  "description": "Turn VS Code into your compliant AI playground! With Agent Maestro, spin up Cline or Roo on demand and plug Claude Code, Codex, Gemini CLI, or CodeBuddy / WorkBuddy straight in through an OpenAI/Anthropic/Gemini-compatible API.",
-  "version": "2.14.1",
+  "description": "Turn VS Code into your compliant AI playground! With Agent Maestro, spin up Cline or Roo on demand and plug Claude Code, Codex, Gemini CLI, Grok Build, CodeBuddy / WorkBuddy, or DSH Desktop straight in through an OpenAI/Anthropic/Gemini-compatible API.",
+  "version": "2.17.1",
   "icon": "assets/icons/icon.png",
   "publisher": "Joouis",
   "repository": "https://github.com/Joouis/agent-maestro",
   "engines": {
-    "vscode": "^1.120.0",
+    "vscode": "^1.142.0",
     "node": ">=22"
   },
-  "packageManager": "pnpm@11.9.0",
+  "packageManager": "pnpm@11.28.11",
   "categories": [
     "AI",
     "Chat",
@@ -38,6 +38,8 @@
     "anthropic",
     "claude code",
     "claude",
+    "grok",
+    "grok build",
     "openai",
     "codex",
     "gpt",
@@ -85,11 +87,123 @@
           "description": "Allow the extension to access files outside of the current workspace",
           "scope": "application"
         },
+        "agent-maestro.suppressNoClaudeModelsWarning": {
+          "type": "boolean",
+          "default": false,
+          "description": "Suppress the warning when no Claude models are reported by the VS Code Language Model API.",
+          "scope": "application"
+        },
         "agent-maestro.fallbackModelId": {
           "type": "string",
           "default": "",
           "description": "Model ID to use when a requested model is unavailable after exact and fuzzy matching. Leave empty to use VS Code's automatic model fallback.",
           "scope": "application"
+        },
+        "agent-maestro.proxyServerCorsOrigins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Browser origins allowed to call the API server, as exact `scheme://host[:port]` values (e.g. `http://localhost:5173`, `https://xxxx.devtunnels.ms`). `*` allows any origin; combine it with API keys. Requests from other origins are rejected with 403. Clients that send no `Origin` header (CLIs, SDKs) are unaffected.",
+          "scope": "application"
+        },
+        "agent-maestro.mcpServerCorsOrigins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Browser origins allowed to open MCP sessions, as exact `scheme://host[:port]` values. `*` allows any origin; combine it with an Admin API Key. Clients that send no `Origin` header are unaffected.",
+          "scope": "application"
+        },
+        "agent-maestro.usage.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Record local model-call metrics for the usage dashboard. Stores no prompts, response content, credentials, or tool arguments.",
+          "scope": "application"
+        },
+        "agent-maestro.usage.priceOverrides": {
+          "type": "object",
+          "default": {},
+          "scope": "application",
+          "description": "Exact model ID to USD per million text tokens. Estimates only; use your BYOK rates. Required input/output, optional cacheRead/cacheWrite. Overrides replace catalog rates.",
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "input",
+              "output"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "input": {
+                "type": "number",
+                "minimum": 0
+              },
+              "output": {
+                "type": "number",
+                "minimum": 0
+              },
+              "cacheRead": {
+                "type": "number",
+                "minimum": 0
+              },
+              "cacheWrite": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "agent-maestro.usage.priceAliases": {
+          "type": "object",
+          "default": {},
+          "scope": "application",
+          "description": "Explicit exact model ID aliases for usage cost estimates. No fuzzy matching; unknown models remain unpriced.",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "agent-maestro.usage.autoSessionNames": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Automatically resolve Codex session names from session_index.jsonl in Codex Home, CODEX_HOME, or ~/.codex. Reads only ID/title metadata on the extension host; no credentials or transcripts. Disable to stop automatic discovery; manual imports are managed separately."
+        },
+        "agent-maestro.usage.codexHome": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Optional absolute Codex home directory for automatic session names. Empty uses CODEX_HOME or ~/.codex on this extension host. For remote/container hosts, use a read-only mounted metadata directory. No recursive search is performed."
+        },
+        "agent-maestro.usage.githubCredits.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Poll official GitHub AI-credit billing usage via existing GitHub CLI login every 30 minutes while the dashboard is visible. No login scopes are changed. Only usage totals are stored locally. Organization-managed plans require organization billing access."
+        },
+        "agent-maestro.usage.githubCredits.scope": {
+          "type": "string",
+          "enum": [
+            "user",
+            "organization"
+          ],
+          "default": "user",
+          "scope": "application",
+          "description": "Billing scope. User applies only to a personally billed Copilot plan; organization requires administrator billing permissions."
+        },
+        "agent-maestro.usage.githubCredits.organization": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Organization login for organization-scoped GitHub AI-credit usage."
+        },
+        "agent-maestro.usage.githubCredits.monthlyAllowance": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0,
+          "scope": "application",
+          "description": "Known monthly allowance in AI credits for the selected billing scope, entered by you. GitHub usage API does not expose quota. Zero means unknown; percentages and month-end over/under projection remain unavailable."
         }
       }
     },
@@ -160,6 +274,11 @@
         "category": "Agent Maestro"
       },
       {
+        "command": "agent-maestro.configureGrokBuild",
+        "title": "Configure Grok Build Settings",
+        "category": "Agent Maestro"
+      },
+      {
         "command": "agent-maestro.configureGeminiCli",
         "title": "Configure Gemini CLI Settings",
         "category": "Agent Maestro"
@@ -175,14 +294,30 @@
         "category": "Agent Maestro"
       },
       {
+        "command": "agent-maestro.configureCopilotPromptCache",
+        "title": "Configure Copilot Prompt Cache",
+        "category": "Agent Maestro"
+      },
+      {
         "command": "agent-maestro.setLlmApiKey",
         "title": "Set LLM API Key",
+        "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.setAdminApiKey",
+        "title": "Set Admin API Key",
         "category": "Agent Maestro"
       },
       {
         "command": "agent-maestro.setExaApiKey",
         "title": "Set Exa API Key",
         "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.openUsageDashboard",
+        "title": "Open Usage Dashboard",
+        "category": "Agent Maestro",
+        "icon": "$(graph)"
       }
     ]
   },
@@ -209,11 +344,11 @@
     "@trivago/prettier-plugin-sort-imports": "^5.2.2",
     "@types/mocha": "^10.0.10",
     "@types/node": "20.x",
-    "@types/vscode": "^1.120.0",
+    "@types/vscode": "^1.140.0",
     "@typescript-eslint/eslint-plugin": "^8.31.1",
     "@typescript-eslint/parser": "^8.31.1",
     "@vscode/test-cli": "^0.0.10",
-    "@vscode/test-electron": "^2.5.2",
+    "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^3.7.0",
     "esbuild": "^0.25.3",
     "eslint": "^9.25.1",

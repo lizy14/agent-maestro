@@ -38,9 +38,34 @@ suite("Buddy settings preservation", () => {
     });
     assert.ok(!fs.existsSync(file));
   });
+  test("treats WorkBuddy's empty-array placeholder as empty settings", () => {
+    const file = path.join(directory, "models.json");
+    fs.writeFileSync(file, "[]");
+    const snapshot = readBuddySettings(file);
+    assert.deepStrictEqual(snapshot.settings, {});
+    assert.strictEqual(snapshot.original, "[]");
+    assert.strictEqual(fs.readFileSync(file, "utf8"), "[]");
+  });
+  test("backups the empty-array placeholder before replacing it", () => {
+    const file = path.join(directory, "models.json");
+    fs.writeFileSync(file, "[]");
+    const snapshot = readBuddySettings(file);
+    assert.strictEqual(writeBuddySettings(snapshot, { models: [model("a")] }), true);
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
+      models: [model("a")],
+    });
+    const backups = fs
+      .readdirSync(directory)
+      .filter((name) => name.startsWith("models.json.") && name.endsWith(".bak"));
+    assert.strictEqual(backups.length, 1);
+    assert.strictEqual(
+      fs.readFileSync(path.join(directory, backups[0]), "utf8"),
+      "[]",
+    );
+  });
   for (const content of [
     "null",
-    "[]",
+    "[1]",
     "1",
     '"text"',
     "{broken",

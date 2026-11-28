@@ -9,6 +9,7 @@ import {
 } from "openai/resources/responses/responses";
 import * as vscode from "vscode";
 
+import { sendTrackedRequest } from "../../../usage/tracker";
 import {
   getChatModelClient,
   getCopilotModelConfiguration,
@@ -18,20 +19,31 @@ import {
 import { logger } from "../../../utils/logger";
 import { CommonResponseError } from "../../schemas/openai";
 import { handleErrorWithLogging } from "../../utils/errorDiagnostics";
+import { sendLanguageModelRequest } from "../../utils/languageModelRequest";
 import {
   LanguageModelClientDisconnectedError,
   LanguageModelRequestLifecycle,
   LanguageModelRequestTimeoutError,
   interruptibleLanguageModelStream,
 } from "../../utils/languageModelRequestLifecycle";
+import {
+  encryptedThinkingOptions,
+  isThinkingPart,
+} from "../../utils/languageModelThinking";
 import { extractOpenAIResponsesUsage } from "../../utils/openai";
 import {
   OpenAIResponsesStatus,
   OutputItem,
   PlaintextResponseFunctionToolCall,
+  ProviderReasoningError,
+  ReasoningItems,
   ResponseSSEWriter,
+  ResponsesModelPart,
+  ResponsesReasoningError,
+  ResponsesToolSearchError,
   buildOpenAIResponsesEnvelope,
-  buildResponseOutput,
+  buildResponseOutputFromParts,
+  buildToolSearchCall,
   closeMessageOutputItem,
   convertResponsesInputToVSCode,
   customToolCallInput,
@@ -43,10 +55,13 @@ import {
   getCurrentTimestamp,
   openMessageOutputItem,
   plaintextFunctionCallMetadata,
+  thinkingToResponseReasoning,
   withOpenAIResponsesHeartbeat,
   writeCustomToolCallOutputItem,
   writeFunctionToolCallOutputItem,
   writeMessageOutputTextDelta,
+  writeReasoningOutputItem,
+  writeToolSearchCallOutputItem,
 } from "../../utils/openaiResponses";
 import {
   OpenAIResponsesRequestValidationError,
@@ -87,7 +102,7 @@ Limitations:
 - Images: only base64 data URI supported (URL-based images fall back to JSON)
 - input_file: not supported (serialized as JSON text)
 - URL citations are synthesized from normalized web search results; other annotations are empty
-- Reasoning: not generated (VSCode LM doesn't expose reasoning tokens)`,
+- Reasoning: encrypted state is replayed when the host exposes compatible thinking constructors`,
   request: {
     body: {
       content: {
@@ -285,7 +300,7 @@ export function registerOpenaiResponsesRoutes(
 
       const effectiveTools = [
         ...(tools ?? []),
-        ...extractAdditionalTools(input),
+        ...extractAdditionalTools(input, tools),
       ];
       const preparedTools = prepareOpenAIResponsesTools({
         tools: effectiveTools,
@@ -307,12 +322,13 @@ export function registerOpenaiResponsesRoutes(
       }
 
       // 4. Get chat model client
-      const { client, error: clientError } =
+      const { client: initialClient, error: clientError } =
         await resolveChatModelClient(model);
 
       if (clientError) {
         return c.json(clientError, 404);
       }
+      let client = initialClient!;
 
       logger.debug("/v1/responses payload:");
       logger.debug(JSON.stringify(requestBody, null, 2));
@@ -333,6 +349,7 @@ export function registerOpenaiResponsesRoutes(
       lmChatMessages = vsCodeMessages;
 
       const lmRequestOptions: vscode.LanguageModelChatRequestOptions = {
+        ...encryptedThinkingOptions(),
         justification:
           "OpenAI Responses API endpoint using VS Code Language Model API",
         modelOptions,
@@ -360,7 +377,7 @@ export function registerOpenaiResponsesRoutes(
               : undefined,
           messages: vsCodeMessages,
           metadata,
-          model,
+          model: client.id,
           parallelToolCalls: parallel_tool_calls,
           preparedTools,
           provider: options.webSearchProvider!,
@@ -374,16 +391,20 @@ export function registerOpenaiResponsesRoutes(
 
       // 9. Handle non-streaming response
       if (!stream) {
-        const response = await requestLifecycle.waitFor(
-          client.sendRequest(
-            vsCodeMessages,
-            configuredRequestOptions,
-            cancellationToken,
-          ),
-        );
+        const sent = await sendLanguageModelRequest({
+          client,
+          messages: vsCodeMessages,
+          options: lmRequestOptions,
+          copilotConfiguration,
+          lifecycle: requestLifecycle,
+          resolve: resolveChatModelClient,
+        });
+        const response = sent.response;
+        client = sent.client;
         let accumulatedText = "";
         const toolCalls: { callId: string; name: string; input: unknown }[] =
           [];
+        const parts: ResponsesModelPart[] = [];
         let responseUsage: ResponseUsage | undefined;
 
         for await (const chunk of interruptibleLanguageModelStream(
@@ -392,21 +413,24 @@ export function registerOpenaiResponsesRoutes(
         )) {
           if (chunk instanceof vscode.LanguageModelTextPart) {
             accumulatedText += chunk.value;
+            parts.push(chunk);
           } else if (chunk instanceof vscode.LanguageModelToolCallPart) {
+            parts.push(chunk);
             toolCalls.push({
               callId: chunk.callId,
               name: chunk.name,
               input: chunk.input,
             });
+          } else if (isThinkingPart(chunk)) {
+            parts.push(chunk);
           } else if (chunk instanceof vscode.LanguageModelDataPart) {
             responseUsage = extractOpenAIResponsesUsage(chunk) ?? responseUsage;
           }
         }
 
         // Build output
-        const output = buildResponseOutput(
-          accumulatedText,
-          toolCalls,
+        const output = buildResponseOutputFromParts(
+          parts,
           preparedTools.toolMap,
         );
 
@@ -440,7 +464,7 @@ export function registerOpenaiResponsesRoutes(
           object: "response",
           status: "completed",
           created_at: getCurrentTimestamp(),
-          model,
+          model: client.id,
           output,
           error: null,
           incomplete_details: null,
@@ -477,7 +501,7 @@ export function registerOpenaiResponsesRoutes(
             buildOpenAIResponsesEnvelope({
               id: responseId,
               createdAt,
-              model,
+              model: client.id,
               metadata,
               parallelToolCalls: parallel_tool_calls,
               toolChoice: tool_choice,
@@ -512,15 +536,19 @@ export function registerOpenaiResponsesRoutes(
             writeSSE,
             sequenceNumberRef,
             async (writeSSE) => {
-              const response = await requestLifecycle!.waitFor(
-                client.sendRequest(
-                  vsCodeMessages,
-                  configuredRequestOptions,
-                  cancellationToken,
-                ),
-              );
+              const sent = await sendLanguageModelRequest({
+                client,
+                messages: vsCodeMessages,
+                options: lmRequestOptions,
+                copilotConfiguration,
+                lifecycle: requestLifecycle!,
+                resolve: resolveChatModelClient,
+              });
+              const response = sent.response;
+              client = sent.client;
               // Process stream
               const output: OutputItem[] = [];
+              const reasoning = new ReasoningItems("provider");
               let outputIndex = 0;
               let contentIndex = 0;
               let currentMessageId: string | null = null;
@@ -578,6 +606,18 @@ export function registerOpenaiResponsesRoutes(
                   const toolName = toolInfo?.name ?? chunk.name;
                   const toolNamespace = toolInfo?.namespace;
 
+                  if (toolInfo?.isToolSearch) {
+                    const item = buildToolSearchCall(chunk.callId, chunk.input);
+                    output.push(item);
+                    await writeToolSearchCallOutputItem(
+                      writeSSE,
+                      item,
+                      outputIndex++,
+                      sequenceNumberRef,
+                    );
+                    continue;
+                  }
+
                   if (toolInfo?.isCustom) {
                     const ctcId = generateCustomToolCallId();
                     const callId = chunk.callId;
@@ -622,6 +662,35 @@ export function registerOpenaiResponsesRoutes(
                     sequenceNumberRef,
                   );
                   outputIndex++;
+                } else if (isThinkingPart(chunk)) {
+                  if (currentMessageId) {
+                    output.push(
+                      await closeMessageOutputItem(
+                        writeSSE,
+                        currentMessageId,
+                        outputIndex++,
+                        contentIndex,
+                        accumulatedText,
+                        sequenceNumberRef,
+                      ),
+                    );
+                    currentMessageId = null;
+                    accumulatedText = "";
+                  }
+                  const item = thinkingToResponseReasoning(chunk);
+                  if (
+                    !item ||
+                    !reasoning.accept(item.id, item.encrypted_content)
+                  ) {
+                    continue;
+                  }
+                  output.push(item);
+                  await writeReasoningOutputItem(
+                    writeSSE,
+                    item,
+                    outputIndex++,
+                    sequenceNumberRef,
+                  );
                 } else if (chunk instanceof vscode.LanguageModelDataPart) {
                   responseUsage =
                     extractOpenAIResponsesUsage(chunk) ?? responseUsage;
@@ -712,13 +781,15 @@ export function registerOpenaiResponsesRoutes(
                   object: "response",
                   status: "failed",
                   created_at: createdAt,
-                  model: model,
+                  model: client.id,
                   output: [],
                   error: {
                     code:
                       error instanceof LanguageModelRequestTimeoutError
                         ? "request_timeout"
-                        : "server_error",
+                        : error instanceof ProviderReasoningError
+                          ? error.code
+                          : "server_error",
                     message:
                       error instanceof Error ? error.message : String(error),
                   },
@@ -737,7 +808,26 @@ export function registerOpenaiResponsesRoutes(
     } catch (error) {
       requestLifecycle?.dispose();
 
-      if (error instanceof OpenAIResponsesRequestValidationError) {
+      if (error instanceof ProviderReasoningError) {
+        logger.error("Responses provider returned conflicting reasoning state");
+        return c.json(
+          {
+            error: {
+              type: "upstream_error",
+              message: error.message,
+              param: null,
+              code: error.code,
+            },
+          },
+          502,
+        );
+      }
+
+      if (
+        error instanceof OpenAIResponsesRequestValidationError ||
+        error instanceof ResponsesReasoningError ||
+        error instanceof ResponsesToolSearchError
+      ) {
         return c.json(
           {
             error: {

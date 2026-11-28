@@ -14,6 +14,8 @@ import {
   ResponseInputItem,
   ResponseOutputMessage,
   ResponseOutputText,
+  ResponseReasoningItem,
+  ResponseToolSearchCall,
   ResponseUsage,
   Tool,
   ToolChoiceAllowed,
@@ -29,6 +31,13 @@ import * as vscode from "vscode";
 
 import { logger } from "../../utils/logger";
 import { mimeForVscodeLm } from "./imageMime";
+import {
+  ThinkingPart,
+  createModelMessage,
+  getThinkingRuntime,
+  hasEncryptedThinking,
+  isThinkingPart,
+} from "./languageModelThinking";
 import { SSE_HEARTBEAT_INTERVAL_MS } from "./sseHeartbeat";
 import {
   type ToolHistoryMessage,
@@ -60,7 +69,226 @@ export type OutputItem =
   | ResponseOutputMessage
   | PlaintextResponseFunctionToolCall
   | ResponseCustomToolCall
+  | ResponseToolSearchCall
+  | ResponseReasoningItem
   | ResponseFunctionWebSearch;
+
+export type ResponsesModelPart =
+  | vscode.LanguageModelTextPart
+  | vscode.LanguageModelToolCallPart
+  | ThinkingPart;
+
+export class ResponsesReasoningError extends Error {
+  readonly param = "input";
+  constructor(
+    message: string,
+    readonly code: "reasoning_unavailable" | "invalid_reasoning",
+  ) {
+    super(message);
+  }
+}
+
+export class ProviderReasoningError extends Error {
+  readonly code = "invalid_provider_reasoning";
+}
+
+export class ResponsesToolSearchError extends Error {
+  readonly code = "invalid_tool_search";
+  constructor(
+    message: string,
+    readonly param: "input" | "tools",
+  ) {
+    super(message);
+  }
+}
+
+export class ReasoningItems {
+  private readonly seen = new Map<string, string>();
+  constructor(private readonly source: "input" | "provider") {}
+
+  accept(id: string, encrypted: string): boolean {
+    const previous = this.seen.get(id);
+    if (previous !== undefined) {
+      if (previous !== encrypted) {
+        logger.warn(
+          "Rejecting Responses reasoning: conflicting state for duplicate ID",
+        );
+        const message = "Conflicting encrypted reasoning for the same ID";
+        if (this.source === "provider") {
+          throw new ProviderReasoningError(message);
+        }
+        throw new ResponsesReasoningError(message, "invalid_reasoning");
+      }
+      return false;
+    }
+    this.seen.set(id, encrypted);
+    return true;
+  }
+}
+
+const REASONING_STATE_PREFIX = "am_reasoning_v1:";
+
+function decodeReasoningState(item: Record<string, unknown>): {
+  id: string;
+  encrypted: string;
+} {
+  const encrypted = item.encrypted_content as string;
+  if (!encrypted.startsWith(REASONING_STATE_PREFIX)) {
+    if (typeof item.id === "string" && item.id) {
+      return { id: item.id, encrypted };
+    }
+    logger.warn(
+      "Rejecting Responses reasoning: provider ID missing from raw state",
+    );
+    throw new ResponsesReasoningError(
+      "Encrypted reasoning without its provider ID must use AM's opaque replay state",
+      "invalid_reasoning",
+    );
+  }
+  const state = encrypted.slice(REASONING_STATE_PREFIX.length);
+  const separator = state.indexOf(":");
+  const lengthText = state.slice(0, separator);
+  const idByteLength = Number(lengthText);
+  if (
+    separator > 0 &&
+    Number.isSafeInteger(idByteLength) &&
+    idByteLength > 0 &&
+    String(idByteLength) === lengthText
+  ) {
+    const payload = state.slice(separator + 1);
+    const idBytes = Buffer.from(payload, "utf8").subarray(0, idByteLength);
+    const id = idBytes.toString("utf8");
+    // Check UTF-8 boundaries, then slice the original string to leave ciphertext untouched.
+    if (
+      idBytes.length === idByteLength &&
+      Buffer.byteLength(id, "utf8") === idByteLength &&
+      payload.startsWith(id) &&
+      id.length < payload.length
+    ) {
+      return { id, encrypted: payload.slice(id.length) };
+    }
+  }
+  logger.warn("Rejecting Responses reasoning: malformed opaque replay state");
+  throw new ResponsesReasoningError(
+    "Invalid AM reasoning replay state",
+    "invalid_reasoning",
+  );
+}
+
+export function restoreReasoningPart(
+  item: ResponseReasoningItem,
+  runtime: ReturnType<typeof getThinkingRuntime>,
+): ThinkingPart {
+  if (!runtime) {
+    logger.warn(
+      "Rejecting Responses reasoning: host cannot replay encrypted state",
+    );
+    throw new ResponsesReasoningError(
+      "This VS Code host does not expose the thinking runtime needed to replay encrypted reasoning. Try updating VS Code and GitHub Copilot, or start a new session without this reasoning history. Verified combination: VS Code 1.142.0 / Copilot 0.70.0; availability in other versions is not guaranteed.",
+      "reasoning_unavailable",
+    );
+  }
+  const part = new runtime.Thinking("", item.id, {
+    encrypted_content: item.encrypted_content,
+    vscode_thinking_origin_api: "responses",
+  });
+  if (
+    !hasEncryptedThinking(part) ||
+    part.id !== item.id ||
+    part.metadata.encrypted_content !== item.encrypted_content
+  ) {
+    logger.warn(
+      "Rejecting Responses reasoning: host cannot preserve encrypted state metadata",
+    );
+    throw new ResponsesReasoningError(
+      "This VS Code host cannot preserve encrypted reasoning state. Try updating VS Code and GitHub Copilot, or start a new session without this reasoning history.",
+      "reasoning_unavailable",
+    );
+  }
+  return part;
+}
+
+export const thinkingToResponseReasoning = (
+  part: ThinkingPart,
+): (ResponseReasoningItem & { encrypted_content: string }) | undefined => {
+  if (!hasEncryptedThinking(part)) {
+    return undefined;
+  }
+  const idBytes = Buffer.from(part.id, "utf8");
+  if (idBytes.toString("utf8") !== part.id) {
+    logger.warn("Rejecting Responses reasoning: invalid provider ID encoding");
+    throw new ProviderReasoningError("Invalid provider reasoning ID encoding");
+  }
+  const encrypted = part.metadata.encrypted_content;
+  return {
+    type: "reasoning",
+    id: part.id,
+    // Codex can drop item IDs on replay. Length framing preserves the provider's
+    // ID without re-encoding the ciphertext or adding server-side storage.
+    encrypted_content:
+      REASONING_STATE_PREFIX + idBytes.length + ":" + part.id + encrypted,
+    summary: [],
+  };
+};
+
+export const buildResponseOutputFromParts = (
+  parts: readonly ResponsesModelPart[],
+  toolMap: ToolMap,
+): OutputItem[] => {
+  const output: OutputItem[] = [];
+  const reasoning = new ReasoningItems("provider");
+  let text = "";
+  const flushText = () => {
+    if (text) {
+      output.push(...buildResponseOutput(text, [], toolMap));
+      text = "";
+    }
+  };
+  for (const part of parts) {
+    if (part instanceof vscode.LanguageModelTextPart) {
+      text += part.value;
+    } else if (isThinkingPart(part)) {
+      flushText();
+      const item = thinkingToResponseReasoning(part);
+      if (item && reasoning.accept(item.id, item.encrypted_content)) {
+        output.push(item);
+      }
+    } else {
+      flushText();
+      output.push(
+        ...buildResponseOutput(
+          "",
+          [{ callId: part.callId, name: part.name, input: part.input }],
+          toolMap,
+        ),
+      );
+    }
+  }
+  flushText();
+  return output;
+};
+
+export const writeReasoningOutputItem = async (
+  writeSSE: ResponseSSEWriter,
+  item: ResponseReasoningItem,
+  outputIndex: number,
+  sequenceNumberRef: { value: number },
+): Promise<void> => {
+  for (const event of [
+    "response.output_item.added",
+    "response.output_item.done",
+  ]) {
+    await writeSSE({
+      event,
+      data: JSON.stringify({
+        type: event,
+        output_index: outputIndex,
+        item,
+        sequence_number: sequenceNumberRef.value++,
+      }),
+    });
+  }
+};
 
 export type OpenAIResponsesStatus =
   | "completed"
@@ -426,6 +654,26 @@ export const writeCustomToolCallOutputItem = async (
   });
 };
 
+export const writeToolSearchCallOutputItem = async (
+  writeSSE: ResponseSSEWriter,
+  item: ResponseToolSearchCall,
+  outputIndex: number,
+  sequenceNumberRef: { value: number },
+): Promise<void> => {
+  for (const phase of ["added", "done"] as const) {
+    const type = `response.output_item.${phase}`;
+    await writeSSE({
+      event: type,
+      data: JSON.stringify({
+        type,
+        output_index: outputIndex,
+        item: phase === "added" ? { ...item, status: "in_progress" } : item,
+        sequence_number: sequenceNumberRef.value++,
+      }),
+    });
+  }
+};
+
 export const writeFunctionToolCallOutputItem = async (
   writeSSE: ResponseSSEWriter,
   item: PlaintextResponseFunctionToolCall,
@@ -504,10 +752,10 @@ const convertInputImageToVSCodePart = (
 export const convertInputContentToVSCodePart = (
   content: ResponseInputContent | ResponseOutputText,
 ): vscode.LanguageModelTextPart | vscode.LanguageModelDataPart => {
-  // `encrypted_content` is an opaque encrypted reasoning blob (Codex/OpenAI
-  // round-trips it back to the provider). It's not in the SDK content union.
-  // VSCode LM can't decrypt or use it, and dumping the ciphertext into the
-  // prompt is harmful, so drop it.
+  // Encrypted reasoning belongs to top-level reasoning items, not message
+  // text content. Never put ciphertext into the model's ordinary prompt.
+  // TODO: Remove this legacy guard once clients no longer send encrypted_content
+  // as a message content part.
   if ((content as { type?: string }).type === "encrypted_content") {
     logger.debug("Dropping encrypted_content part (not usable by VSCode LM)");
     return new vscode.LanguageModelTextPart("");
@@ -671,6 +919,127 @@ export const convertResponsesItemToVSCode = (
 
   const typedItem = item as unknown as Record<string, unknown>;
 
+  if (typedItem.type === "reasoning") {
+    if (
+      typedItem.encrypted_content === undefined ||
+      typedItem.encrypted_content === null
+    ) {
+      logger.debug("Skipping Responses reasoning: summary-only item");
+      return null;
+    }
+    if (
+      (typedItem.id !== undefined &&
+        (typeof typedItem.id !== "string" || !typedItem.id)) ||
+      typeof typedItem.encrypted_content !== "string" ||
+      !typedItem.encrypted_content
+    ) {
+      logger.warn(
+        "Rejecting Responses reasoning: invalid ID or encrypted state",
+      );
+      throw new ResponsesReasoningError(
+        "Reasoning requires encrypted_content and a valid ID when provided",
+        "invalid_reasoning",
+      );
+    }
+    const { id, encrypted } = decodeReasoningState(typedItem);
+    return createModelMessage(vscode.LanguageModelChatMessageRole.Assistant, [
+      restoreReasoningPart(
+        {
+          type: "reasoning",
+          id,
+          encrypted_content: encrypted,
+          summary: [],
+        },
+        getThinkingRuntime(),
+      ),
+    ]);
+  }
+
+  if (item.type === "tool_search_call") {
+    if (
+      (item.execution !== undefined &&
+        item.execution !== null &&
+        item.execution !== "client") ||
+      typeof item.call_id !== "string" ||
+      !item.call_id ||
+      !item.arguments ||
+      typeof item.arguments !== "object" ||
+      Array.isArray(item.arguments)
+    ) {
+      throw new ResponsesToolSearchError(
+        "Client tool search history requires a call_id and object arguments.",
+        "input",
+      );
+    }
+    return vscode.LanguageModelChatMessage.Assistant([
+      new vscode.LanguageModelToolCallPart(
+        item.call_id,
+        CLIENT_TOOL_SEARCH_LM_NAME,
+        item.arguments,
+      ),
+    ]);
+  }
+
+  if (item.type === "tool_search_output") {
+    if (
+      (item.execution !== undefined &&
+        item.execution !== null &&
+        item.execution !== "client") ||
+      typeof item.call_id !== "string" ||
+      !item.call_id ||
+      !Array.isArray(item.tools)
+    ) {
+      throw new ResponsesToolSearchError(
+        "Client tool search output requires a call_id and a tools array.",
+        "input",
+      );
+    }
+    // Only names (and custom formats) are replayed: the full schemas are
+    // already sent as tool declarations, so repeating them here doubles input.
+    // Names use the declared LM tool name so the model sees one spelling.
+    type DiscoveredToolSummary = string | { name: string; format: unknown };
+    type DiscoveredTool = {
+      type?: string;
+      name?: string;
+      format?: unknown;
+      tools?: DiscoveredTool[];
+    };
+    const summarize = (
+      tool: DiscoveredTool,
+      name: string,
+    ): DiscoveredToolSummary =>
+      tool.type === "custom" && tool.format
+        ? { name, format: tool.format }
+        : name;
+    const discoveredTools = (
+      item.tools as unknown[]
+    ).flatMap<DiscoveredToolSummary>((entry) => {
+      if (!entry || typeof entry !== "object") {
+        return [];
+      }
+      const tool = entry as DiscoveredTool;
+      if (tool.type === "namespace") {
+        const namespace = tool.name;
+        if (!namespace || !Array.isArray(tool.tools)) {
+          return [];
+        }
+        return tool.tools.flatMap((member) =>
+          member?.name
+            ? [summarize(member, encodeNamespacedName(namespace, member.name))]
+            : [],
+        );
+      }
+      return tool.name ? [summarize(tool, tool.name)] : [];
+    });
+    return vscode.LanguageModelChatMessage.User([
+      new vscode.LanguageModelToolResultPart(item.call_id, [
+        new vscode.LanguageModelTextPart(
+          JSON.stringify({ discovered_tools: discoveredTools }),
+        ),
+      ]),
+    ]);
+  }
+
   // Handle function_call (ResponseFunctionToolCall)
   if (typedItem.type === "function_call") {
     const fc = item as ResponseFunctionToolCall;
@@ -734,6 +1103,13 @@ export const convertResponsesItemToVSCode = (
     return null;
   }
 
+  if (typedItem.type === "web_search_call") {
+    logger.debug(
+      "Skipping hosted-search item: replay uses its final message and synthesis reasoning",
+    );
+    return null;
+  }
+
   // Handle agent_message (Codex sub-agent/collaboration inter-agent message).
   // Not part of the OpenAI SDK; its `content` is an array of input_* parts.
   // Surface it as a User message so the model sees the exchanged text, tagging
@@ -786,10 +1162,11 @@ const responseItemToHistory = (
   const raw = item as unknown as {
     type?: string;
     role?: string;
-    arguments?: string;
+    arguments?: unknown;
     input?: string;
     call_id?: string;
     output?: unknown;
+    tools?: unknown;
   };
   const toolType = raw.type?.startsWith("custom_tool") ? "custom" : "function";
   return {
@@ -798,12 +1175,19 @@ const responseItemToHistory = (
         ? "assistant"
         : "user",
     boundary: raw.role === "system" || raw.role === "developer",
+    continuesAssistantTurn: raw.role === "assistant",
     parts: converted.content.map((part): ToolHistoryPart => {
+      if (isThinkingPart(part)) {
+        return { kind: "reasoning", part };
+      }
       if (part instanceof vscode.LanguageModelToolCallPart) {
         let value: unknown = raw.input;
         if (toolType === "function") {
           try {
-            value = JSON.parse(raw.arguments!);
+            value =
+              typeof raw.arguments === "string"
+                ? JSON.parse(raw.arguments)
+                : raw.arguments;
           } catch {
             value = raw.arguments;
           }
@@ -825,7 +1209,7 @@ const responseItemToHistory = (
           parts: part.content as Array<
             vscode.LanguageModelTextPart | vscode.LanguageModelDataPart
           >,
-          value: raw.output,
+          value: raw.type === "tool_search_output" ? raw.tools : raw.output,
         };
       }
       return { kind: "content", parts: [part] };
@@ -841,6 +1225,7 @@ export const convertResponsesInputToVSCode = (
   instruction?: string | ResponseInput | null,
 ): vscode.LanguageModelChatMessage[] => {
   const history: ToolHistoryMessage[] = [];
+  const reasoning = new ReasoningItems("input");
   const appendInput = (value: string | ResponseInput | undefined | null) => {
     if (typeof value === "string") {
       history.push({
@@ -853,7 +1238,34 @@ export const convertResponsesInputToVSCode = (
       for (const item of value) {
         const message = responseItemToHistory(item);
         if (message) {
-          history.push(message);
+          const originalLength = message.parts.length;
+          message.parts = message.parts.filter((part) => {
+            if (part.kind !== "reasoning") {
+              return true;
+            }
+            if (!hasEncryptedThinking(part.part)) {
+              logger.warn(
+                "Rejecting Responses reasoning: unsupported host state metadata",
+              );
+              throw new ResponsesReasoningError(
+                "This VS Code host cannot preserve encrypted reasoning state metadata.",
+                "reasoning_unavailable",
+              );
+            }
+            if (
+              !reasoning.accept(
+                part.part.id,
+                part.part.metadata.encrypted_content,
+              )
+            ) {
+              logger.debug("Skipping Responses reasoning: duplicate ID");
+              return false;
+            }
+            return true;
+          });
+          if (message.parts.length || originalLength === 0) {
+            history.push(message);
+          }
         }
       }
     }
@@ -893,6 +1305,9 @@ export const CUSTOM_TOOL_INPUT_SCHEMA = {
  *    under an *encoded* name `<namespace>__<name>` to keep it unique across
  *    namespaces. The returned `toolMap` records how to decode that back into a
  *    separate `namespace` + bare `name` when serializing the model's tool call.
+ *  - Client `tool_search`: exposed as a function under an internal name and
+ *    returned as a native search call; discovered tools arrive in client
+ *    search outputs.
  * Other tool types (file_search, web_search, etc.) are not executable via
  * VSCode LM and are skipped.
  */
@@ -901,11 +1316,21 @@ export const NAMESPACE_SEPARATOR = "__";
 export const encodeNamespacedName = (namespace: string, name: string): string =>
   `${namespace}${NAMESPACE_SEPARATOR}${name}`;
 
+const TOOL_SEARCH_NAME = "tool_search";
+
+// Copilot's Responses API path strips LM tools named `tool_search` (reserved
+// for its own agent), so GPT models would never see client search under its
+// wire name. See docs/llm-compatibility.md. The alias is reserved while client
+// search is declared; history replay converts items without the declared
+// tools, so it cannot be allocated per request.
+export const CLIENT_TOOL_SEARCH_LM_NAME = "agent_maestro_tool_search";
+
 export type ToolCallInfo = {
   namespace?: string;
   name: string;
   isCustom: boolean;
   plaintextArguments?: boolean;
+  isToolSearch?: boolean;
 };
 
 export type ToolMap = Map<string, ToolCallInfo>;
@@ -981,7 +1406,23 @@ export const convertResponsesToolsToVSCode = (
     description?: string | null,
     parameters?: unknown,
   ) => {
+    const conflictsWithSearch = info.isToolSearch
+      ? toolMap.has(TOOL_SEARCH_NAME)
+      : encodedName === TOOL_SEARCH_NAME &&
+        toolMap.get(CLIENT_TOOL_SEARCH_LM_NAME)?.isToolSearch === true;
+    if (conflictsWithSearch) {
+      throw new ResponsesToolSearchError(
+        "Client tool_search conflicts with another tool named tool_search.",
+        "tools",
+      );
+    }
     if (toolMap.has(encodedName)) {
+      if (info.isToolSearch || toolMap.get(encodedName)?.isToolSearch) {
+        throw new ResponsesToolSearchError(
+          `Tool name "${CLIENT_TOOL_SEARCH_LM_NAME}" is reserved while client tool_search is declared.`,
+          "tools",
+        );
+      }
       logger.warn(
         `Duplicate tool definition for \"${encodedName}\"; keeping the first definition`,
       );
@@ -1009,7 +1450,34 @@ export const convertResponsesToolsToVSCode = (
       continue;
     }
 
-    if (tool.type === "function") {
+    if (tool.type === "tool_search") {
+      if (
+        tool.execution !== undefined &&
+        tool.execution !== null &&
+        tool.execution !== "client"
+      ) {
+        throw new ResponsesToolSearchError(
+          "Only client-executed tool_search is supported.",
+          "tools",
+        );
+      }
+      if (
+        !tool.parameters ||
+        typeof tool.parameters !== "object" ||
+        Array.isArray(tool.parameters)
+      ) {
+        throw new ResponsesToolSearchError(
+          "Client tool_search requires an object parameter schema.",
+          "tools",
+        );
+      }
+      push(
+        CLIENT_TOOL_SEARCH_LM_NAME,
+        { name: TOOL_SEARCH_NAME, isCustom: false, isToolSearch: true },
+        tool.description,
+        tool.parameters,
+      );
+    } else if (tool.type === "function") {
       const funcTool = tool as FunctionTool;
       push(
         funcTool.name,
@@ -1051,12 +1519,13 @@ export const convertResponsesToolsToVSCode = (
 };
 
 /**
- * Extract tools carried by `additional_tools` items in the input array.
+ * Extract declarations from additional tools and client search results.
  * These are tools the developer injects mid-conversation; they must be merged
  * with the request-level tools before being handed to the VSCode LM.
  */
 export const extractAdditionalTools = (
   input: string | ResponseInput | undefined,
+  requestTools: Tool[] = [],
 ): Tool[] => {
   if (!Array.isArray(input)) {
     return [];
@@ -1064,14 +1533,99 @@ export const extractAdditionalTools = (
 
   const tools: Tool[] = [];
   for (const item of input) {
+    if (item && typeof item === "object" && item.type === "additional_tools") {
+      if (Array.isArray(item.tools)) {
+        tools.push(...item.tools);
+      }
+    }
+  }
+
+  const declared = convertResponsesToolsToVSCode([...requestTools, ...tools]);
+  const declaredNames = new Set(declared.tools.map((tool) => tool.name));
+  if (declared.toolMap.get(CLIENT_TOOL_SEARCH_LM_NAME)?.isToolSearch) {
+    declaredNames.add(TOOL_SEARCH_NAME);
+  }
+  const acceptDiscoveredTool = (
+    tool: Tool | NamespaceTool["tools"][number],
+  ): boolean => {
     if (
-      item &&
-      typeof item === "object" &&
-      (item as { type?: string }).type === "additional_tools"
+      !tool ||
+      typeof tool !== "object" ||
+      (tool.type !== "function" && tool.type !== "custom") ||
+      typeof tool.name !== "string" ||
+      !tool.name ||
+      (tool.description !== undefined &&
+        tool.description !== null &&
+        typeof tool.description !== "string") ||
+      (tool.type === "function" &&
+        tool.parameters !== undefined &&
+        tool.parameters !== null &&
+        (typeof tool.parameters !== "object" || Array.isArray(tool.parameters)))
     ) {
-      const additional = item as ResponseInputItem.AdditionalTools;
-      if (Array.isArray(additional.tools)) {
-        tools.push(...additional.tools);
+      logger.warn("Skipping invalid discovered tool declaration");
+      return false;
+    }
+    return true;
+  };
+  const mergeDiscoveredTool = (tool: Tool): boolean => {
+    const names = convertResponsesToolsToVSCode([tool]).tools.map(
+      (converted) => converted.name,
+    );
+    if (names.some((name) => declaredNames.has(name))) {
+      logger.warn("Skipping colliding discovered tool declaration");
+      return false;
+    }
+    names.forEach((name) => declaredNames.add(name));
+    return true;
+  };
+  const searchCalls = new Set<string>();
+  for (const item of input) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    if (item.type === "tool_search_call") {
+      if (
+        typeof item.call_id === "string" &&
+        item.call_id &&
+        (item.execution === undefined ||
+          item.execution === null ||
+          item.execution === "client")
+      ) {
+        searchCalls.add(item.call_id);
+      }
+    } else if (item.type === "tool_search_output") {
+      if (!item.call_id || !searchCalls.has(item.call_id)) {
+        logger.warn("Skipping discovered tools from an orphaned search output");
+        continue;
+      }
+      if (!Array.isArray(item.tools)) {
+        continue;
+      }
+      for (const tool of item.tools) {
+        if (tool && typeof tool === "object" && tool.type === "namespace") {
+          if (
+            typeof tool.name !== "string" ||
+            !tool.name ||
+            (tool.description !== undefined &&
+              tool.description !== null &&
+              typeof tool.description !== "string") ||
+            !Array.isArray(tool.tools)
+          ) {
+            logger.warn("Skipping invalid discovered tool namespace");
+            continue;
+          }
+          const members = tool.tools.filter((member) => {
+            if (!acceptDiscoveredTool(member)) {
+              return false;
+            }
+            return mergeDiscoveredTool({ ...tool, tools: [member] });
+          });
+          if (members.length > 0) {
+            tools.push({ ...tool, tools: members });
+          }
+        } else if (acceptDiscoveredTool(tool) && mergeDiscoveredTool(tool)) {
+          tools.push(tool);
+        }
       }
     }
   }
@@ -1133,6 +1687,9 @@ export const narrowToolsForChoice = (
   const wantCustom = toolChoice.type === "custom";
   const matches = vsCodeTools.filter((t) => {
     const info = toolMap.get(t.name);
+    if (info?.isToolSearch) {
+      return false;
+    }
     const name = info?.name ?? t.name;
     const isCustom = info?.isCustom ?? false;
     return name === targetName && isCustom === wantCustom;
@@ -1171,7 +1728,9 @@ export const buildResponseOutput = (
   for (const tc of toolCalls) {
     const info = toolMap?.get(tc.name);
     const name = info?.name ?? tc.name;
-    if (info?.isCustom) {
+    if (info?.isToolSearch) {
+      output.push(buildToolSearchCall(tc.callId, tc.input));
+    } else if (info?.isCustom) {
       output.push({
         type: "custom_tool_call",
         id: generateCustomToolCallId(),
@@ -1195,6 +1754,25 @@ export const buildResponseOutput = (
   }
 
   return output;
+};
+
+export const buildToolSearchCall = (
+  callId: string,
+  input: unknown,
+): ResponseToolSearchCall => {
+  const validInput =
+    input !== null && typeof input === "object" && !Array.isArray(input);
+  if (!validInput) {
+    logger.warn("Replacing non-object model tool search arguments with {}");
+  }
+  return {
+    type: "tool_search_call",
+    id: `ts_AM-${randomString(12)}`,
+    call_id: callId,
+    execution: "client",
+    arguments: validInput ? input : {},
+    status: "completed",
+  };
 };
 
 export const plaintextFunctionCallMetadata = (

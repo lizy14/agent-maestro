@@ -4,7 +4,7 @@
 [![Visual Studio Marketplace downloads](https://badgen.net/vs-marketplace/d/Joouis.agent-maestro)](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro)
 [![Visual Studio Marketplace rating](https://badgen.net/vs-marketplace/rating/Joouis.agent-maestro)](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro)
 
-Use your preferred coding client with the GitHub Copilot models available in VS Code. Agent Maestro provides a local API bridge for Claude Code, Claude Desktop, Codex, Gemini CLI, DSH Desktop, CodeBuddy / WorkBuddy, and other compatible clients. Model requests use VS Code's Copilot connection and remain subject to your account's model access and usage limits.
+Use your preferred coding client with the GitHub Copilot models available in VS Code. Agent Maestro provides a local API bridge for Claude Code, Claude Desktop, Codex, Gemini CLI, Grok Build, DSH Desktop, CodeBuddy / WorkBuddy, and other compatible clients. Model requests use VS Code's Copilot connection and remain subject to your account's model access and usage limits.
 
 For automation, Agent Maestro also exposes Roo Code tasks through REST and MCP: start work, follow progress, and respond to tool approvals from another application. Cline integration currently supports basic task creation.
 
@@ -12,11 +12,38 @@ For automation, Agent Maestro also exposes Roo Code tasks through REST and MCP: 
 
 ## Features
 
-- **Choose your client and model.** Connect through Anthropic Messages, OpenAI Chat Completions/Responses, or Gemini-compatible endpoints, with setup commands including DSH Desktop and CodeBuddy / WorkBuddy, and a picker of available Copilot models.
+- **Choose your client and model.** Connect through Anthropic Messages, OpenAI Chat Completions/Responses, or Gemini-compatible endpoints, with setup commands including DSH Desktop, CodeBuddy / WorkBuddy, and Grok Build, and a picker of available Copilot models.
 - **Work with tools and images.** Supported tool histories and image inputs are converted to VS Code messages. Ordinary client tools still execute in the client; AM does not run them on its behalf.
+- **Discover Codex tools on demand.** Client-executed Responses `tool_search` calls and their returned tool definitions are preserved, so deferred MCP tools do not all need to be exposed upfront. Server-executed tool search is not supported.
+- **Replay Responses reasoning on compatible hosts.** Agent Maestro detects the host's optional thinking runtime and preserves encrypted state across tool continuations without enabling proposed APIs. See [reasoning compatibility](docs/openai-responses-api-design.md#reasoning-state).
 - **Search for current information.** Exa-backed search supports declared Anthropic/Responses web-search tools and experimental Codex standalone search, with source links and protocol-specific limits.
-- **Configure longer conversations.** Claude Code and Codex setup uses the selected model's advertised context window. Streaming heartbeats keep supported clients connected while a response is pending.
+- **Configure longer conversations.** Claude Code, Codex, and Grok Build setup uses the selected model's advertised context window. Streaming heartbeats keep supported clients connected while a response is pending.
 - **Automate Roo tasks.** Use HTTP/SSE for task progress and interaction, or the MCP task tool for up to 20 concurrent tasks.
+- **Inspect local usage.** Run **Agent Maestro: Open Usage Dashboard** for token/cache totals, latency, model and session breakdowns, and daily charts. No proxy or database service is required.
+
+### Usage dashboard
+
+The dashboard records model calls made through Agent Maestro's Anthropic, OpenAI, and Gemini generation endpoints, including individual rounds of hosted web search. It does not observe native Copilot Chat or other traffic that bypasses Maestro. Token and cache values come from provider usage metadata; missing usage is shown as unavailable, not zero or an invented cache saving. Reasoning tokens are a subset of output tokens. Cache hit rate is token-weighted over calls with reported cache counts; it is not a request hit rate or a billing estimate.
+
+Collection is local and can be disabled with `agent-maestro.usage.enabled`. Records contain numeric usage, timing, model, endpoint, outcome, and bounded client/session identifiersâ€”no prompts, generated text, tool arguments, request bodies, credentials, or arbitrary headers. The extension stores a rotating JSONL journal in its VS Code global storage, retaining at most 31 days and approximately 100 MiB. The dashboard reads at most the newest 50,000 records. Each extension host writes a separate journal, so multiple windows do not overwrite one another. Remote extension hosts keep their own storage; use persistent volumes for dev containers.
+
+Session IDs are taken from the explicit session header, Codex session/thread headers, or model conversation/cache identifier. **Codex session names are discovered automatically** when the dashboard opens, regains focus, or the metadata changes (checked every 30 seconds while visible). Discovery reads only session_index.jsonl from agent-maestro.usage.codexHome, then CODEX_HOME, otherwise ~/.codex on the extension host. You do not need to choose a file. It reads bounded ID/title metadata, never credentials, chat transcripts, or Codex databases. Missing/unavailable metadata leaves session IDs visible and shows a status message. Titles can be sensitive; set agent-maestro.usage.autoSessionNames to false to disable discovery. Automatic names stay in memory; they are not copied into extension state. Manual **Choose metadata file** remains available for unusual layouts; imported names override discovered names until **Forget imported names** is used. Explicit client-supplied names take priority over both. Remote/WSL/container extension hosts cannot automatically read the desktop machine's home; set Codex Home to a read-only mounted metadata directory. Native Copilot Chat names are not available through this integration.
+
+Use preset or custom date ranges and model/session/client/outcome/cache filters. Pivot by model, model × cache hit/miss, session, client, endpoint, or input size. Switch hourly/daily trends between tokens, estimated USD, TTFT, latency, throughput, and cache percentage. The dashboard includes a TTFT histogram and TTFT-versus-uncached-input scatter. JSON/CSV exports contain the selected metrics, including estimate provenance. Statistics start when this version is activated; earlier traffic is not reconstructed. Calls rejected before a model is invoked are not counted.
+
+**Performance measurements are observed at the VS Code model API boundary.** Time to first content (TTFT) starts before sendRequest and ends at the first nonempty text/tool chunk; usage metadata does not count as content. It includes queueing, network, provider buffering, and hidden reasoning, so it is not isolated prefill time. Output throughput is reported output tokens divided by full call duration for completed calls. Stream emission rate is output tokens divided by first-to-last content time, only for completed multi-chunk calls with explicitly reported zero reasoning tokens. It is an approximate delivery rate, not GPU decode throughput or per-token latency. A chunk may contain many tokens. Actual prefill/decode timing and inter-token latency require upstream telemetry; input tokens / TTFT would be misleading.
+
+**Cache cohorts distinguish some cached input, explicitly zero cached input, and unknown.** Use model and input-size pivots when comparing cache-hit versus miss latency; aggregate differences do not establish that caching caused the speedup. Token-weighted hit rate and percentage of calls with any cache reads are shown separately. P50/P95/P99 latency and P50/P95 TTFT are calculated from individual eligible calls; missing values are excluded and coverage is displayed. Timing added by this version is unavailable for old journal entries.
+
+**Dollar figures are API-equivalent estimates, not Copilot bills.** A bundled snapshot of [GitHub Copilot’s official model pricing](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing), retrieved 2026-10-21, provides exact-match input/output/cache rates and long-context thresholds. VS Code exposes optional rates through the proposed languageModelPricing API, but this is not a stable public API in the supported typings. No documented unauthenticated GitHub Copilot price-catalog endpoint is used. The official documentation table is the fallback; explicit BYOK overrides take precedence. Published promotional end dates are respected rather than extending expired rates. Set agent-maestro.usage.priceOverrides with per-million-token input, output, cacheRead, and cacheWrite rates for your BYOK pricing, or use agent-maestro.usage.priceAliases for explicit aliases. Example: { "my-model": { "input": 2, "output": 10, "cacheRead": 0.2 } }. Only exact model IDs and a short explicit spelling-alias map are used; no fuzzy matching or credential access. Unknown models, missing cache counts, and inconsistent usage remain unpriced; totals show priced-call coverage. Missing cache-write counts are treated as zero. Rates are applied at view/export time, so changing them reprices retained history. Legacy premium-request plans, included allowances, auto-selection discounts, nonstandard tiers, non-text modalities, search/tool fees, subscriptions and taxes are not inferred. One AI credit is $0.01 USD under current usage-based billing, but estimated usage cost is not an invoice or remaining-credit balance. Cache savings compare estimated input charges with all input charged at the uncached input rate; writes can make savings negative.
+
+**Month to date** uses the UTC calendar month, matching GitHub billing resets. **Sync GitHub credits** reads the official AI-credit usage endpoint through an existing GitHub CLI login on the extension host. Personal reports apply only to personally billed plans; organization-managed usage requires organization scope and administrator access. Authentication is delegated to gh: no credential files, token values, browser cookies, or private Copilot endpoints are read. No login/scope changes happen automatically.
+
+The official report exposes cumulative gross/net AI-credit usage, **not the plan's quota or remaining credits**. Set agent-maestro.usage.githubCredits.monthlyAllowance to a known allowance for that same billing scope; zero keeps percentage/projection unavailable. Do not substitute an assumed plan quota. The credit panel is separate from locally estimated API cost and shows its source/account, UTC month, capture time, stale state, usage samples, and a linear month-end projection with an above/below-100% indicator. Net reported credits are compared with the configured allowance. The projection uses the latest cumulative total divided by elapsed UTC month time and requires at least 24 hours; reporting lag, discounts, quota changes and irregular activity limit its reliability. It is not a prediction of actual charges.
+
+Enable agent-maestro.usage.githubCredits.enabled for polling at most every 30 minutes while the dashboard is visible. Samples are deduplicated per account/hour, retained for up to 24 months with a 2,000-sample cap, and never summed as incremental usage. Failure preserves the last sample and displays the access/error state; no usable sample is shown as zero. Clear credit history removes only local samples. Organization data represents organization billing, not an individual member's quota. A new month starts a new series. Read the [official billing API documentation](https://docs.github.com/en/rest/billing/usage#get-billing-ai-credit-usage-report-for-a-user) for required permissions.
+
+The UI uses local SVG charts without network resources. Provider calls are observed only through Maestro; native Copilot Chat traffic remains out of scope.
 
 This README and the [documentation index](docs/README.md) describe this checkout. Features in pending `.changeset/` entries may not yet be available in the installed Marketplace release; check the [changelog](CHANGELOG.md) for released versions.
 
@@ -24,11 +51,13 @@ This README and the [documentation index](docs/README.md) describe this checkout
 
 ### Prerequisites
 
-- VS Code **1.120.0 or newer**, with at least one language-model provider installed and authorized (for example, GitHub Copilot). The proxy discovers registered models across vendors; endpoint access and quotas remain provider-dependent.
-- Install the client you want to use: Claude Code, Claude Desktop, Codex, or Gemini CLI. Installing a client alone does not provide proxy models.
+- VS Code **1.142.0 or newer**, with at least one language-model provider installed and authorized (for example, GitHub Copilot). The proxy discovers registered models across vendors; endpoint access and quotas remain provider-dependent.
+- Install the client you want to use: Claude Code, Claude Desktop, Codex, Gemini CLI, Grok Build, DSH Desktop, or CodeBuddy / WorkBuddy. Installing a client alone does not provide proxy models.
 - Install Roo Code or a compatible variant such as Kilo Code only if you need task orchestration. Cline is optional and currently supports task creation only.
 
 For source development, use Node.js 22 or newer and the pnpm version specified in [package.json](package.json).
+
+Responses reasoning replay has been verified with VS Code **1.142.0 / Copilot 0.70.0**. Availability still depends on the host runtime and provider, so Agent Maestro checks the capability at runtime.
 
 ### 1. Install and Start the Proxy
 
@@ -48,8 +77,13 @@ Open the Command Palette and run the relevant command:
 | Claude Desktop | **Agent Maestro: Configure Claude Desktop Settings** | Platform-specific `Claude-3p/configLibrary` gateway configuration                                 |
 | Codex          | **Agent Maestro: Configure Codex Settings**          | `~/.codex/config.toml`                                                                            |
 | Gemini CLI     | **Agent Maestro: Configure Gemini CLI Settings**     | Choose `~/.gemini/.env` or `<workspace>/.gemini/.env`, plus `settings.json` in the same directory |
+| Grok Build     | **Agent Maestro: Configure Grok Build Settings**     | `~/.grok/config.toml`, or `$GROK_HOME/config.toml` when that variable is set                      |
 
-For Claude Code, Codex, or Gemini CLI, choose a model from the picker. If the list is empty, check Copilot sign-in and model availability in VS Code before continuing. Claude Code and Gemini CLI also offer project settings when you want the configuration limited to this workspace.
+For Claude Code, Codex, Gemini CLI, or Grok Build, choose a model from the picker. If the list is empty, check Copilot sign-in and model availability in VS Code before continuing. Claude Code and Gemini CLI also offer project settings when you want the configuration limited to this workspace. Grok Build reads custom models only from its user config, so that command always writes there.
+
+Claude Code also offers an optional model for its client-side auto mode classifier (`CLAUDE_CODE_AUTO_MODE_MODEL`, Claude Code 2.1.301+). Choose **Skip** to let Claude Code use its default.
+
+The configurator also sets `CLAUDE_CODE_AUTO_MODE_SERVER=0`. Agent Maestro cannot forward the server-side auto mode classifier's `anthropic-beta` header and `safeguards` field, so Claude Code keeps classifier requests on the client. Those requests are billed as usual, and the "auto mode classifier billing" notice does not appear. See [Auto mode classifier request charges](https://code.claude.com/docs/en/auto-mode-classifier-billing).
 
 If you have enabled AM's optional LLM API key, apply the [client authentication settings](#access-and-authentication) before the first request. Otherwise, the generated placeholder credentials are sufficient for the default local setup.
 
@@ -62,6 +96,7 @@ Start a fresh client session so it loads the new configuration. For CLI clients,
 | Claude Code CLI | Run `claude`                                         |
 | Codex CLI       | Run `codex`                                          |
 | Gemini CLI      | Run `gemini`                                         |
+| Grok Build      | Start a new `grok` session                           |
 | Claude Desktop  | Fully quit and reopen the app, then start a new chat |
 
 Send this small connectivity check:
@@ -70,7 +105,7 @@ Send this small connectivity check:
 Reply with exactly AM_CONNECTED. Do not read files or use tools.
 ```
 
-Look for the reply **and** the matching request in VS Code's **Output → Agent Maestro** channel. AM logs an incoming request with its resolved model and a completion with token usage; this confirms the client used the proxy rather than another configured provider. The prompt is a smoke check, not a guarantee of exact model output.
+Look for the reply **and** the matching request in VS Code's **Output â†’ Agent Maestro** channel. AM logs an incoming request with its resolved model and a completion with token usage; this confirms the client used the proxy rather than another configured provider. The prompt is a smoke check, not a guarantee of exact model output.
 
 Once connected, try a normal task such as explaining a function in your project. Requests consume model quota, and any tool approvals remain part of the client workflow. If the check fails, see [troubleshooting](#troubleshooting-and-diagnostics). Direct API users can use the [complete request examples](docs/llm-compatibility.md#request-examples).
 
@@ -158,10 +193,13 @@ Searches can use Exa's anonymous allowance, including domain, recency, country, 
 
 These paths have different contracts: Gemini has no hosted-search integration here, and not every native search option or Codex web command is supported. See [search compatibility and supported Codex versions](docs/llm-compatibility.md#web-search).
 
+To disable the missing-Claude popup, set `"agent-maestro.suppressNoClaudeModelsWarning": true` in VS Code **User** settings. The default is `false`; this controls only that warning, not model discovery or routing.
+
 ## Models and Context Windows
 
 - **Claude Code:** Setup writes the selected model's compaction window and defaults the compaction threshold to 85% unless you already set one. For the supported 1M tier, it adds the client-side `[1m]` marker.
 - **Codex:** Setup writes `model_context_window` from the selected model's advertised `maxInputTokens`.
+- **Grok Build:** Setup writes `context_window` from the selected model's advertised `maxInputTokens`. Grok Build keeps its own client web search; the command does not point that tool at the proxy.
 
 AM prefers Copilot-provided usage metadata when available and estimates token counts otherwise. A local estimate can differ from provider usage; see [context-window handling](docs/claude-code-context-window.md) for the exact configuration and limits.
 
@@ -198,13 +236,31 @@ The configurator warns about a workspace-root `.env` that can override user sett
 
 ## Access and Authentication
 
-Authentication is disabled by default. **Agent Maestro: Set LLM API Key** stores an optional key in VS Code SecretStorage; an empty value disables it again. Generated placeholder client keys do not configure the server key. When authentication is enabled, configure the same key in your client, using:
+Authentication is disabled by default. Two optional keys are stored in VS Code SecretStorage:
 
-| Route prefix       | Header                        |
-| ------------------ | ----------------------------- |
-| `/api/anthropic/*` | `x-api-key: <key>`            |
-| `/api/openai/*`    | `Authorization: Bearer <key>` |
-| `/api/gemini/*`    | `x-goog-api-key: <key>`       |
+- **Agent Maestro: Set LLM API Key** grants only the LLM routes. An empty value clears it.
+- **Agent Maestro: Set Admin API Key** grants every route, including `/api/v1` (tasks, files, workspace) and the MCP server. Choose **Generate a random key** (copied to the clipboard and not shown again), enter one manually (at least 16 printable ASCII characters, no spaces), or clear it.
+
+Generated placeholder client keys do not configure the server keys. Use separate values; AM warns if both keys are identical.
+
+| Configured keys | LLM routes           | `/api/v1/*`, `/openapi.json`, MCP |
+| --------------- | -------------------- | --------------------------------- |
+| None            | Allowed              | Allowed                           |
+| LLM only        | LLM key or Admin key | Rejected (403)                    |
+| Admin only      | Admin key            | Admin key                         |
+| Both            | LLM key or Admin key | Admin key                         |
+
+`GET /health` is always public. Send the key with:
+
+| Route prefix                 | Header                                              |
+| ---------------------------- | --------------------------------------------------- |
+| `/api/anthropic/*`           | `x-api-key: <key>`                                  |
+| `/api/openai/*`              | `Authorization: Bearer <key>`                       |
+| `/api/gemini/*`              | `x-goog-api-key: <key>`                             |
+| `/api/v1/*`, `/openapi.json` | `Authorization: Bearer <key>` or `x-api-key: <key>` |
+| MCP server                   | `Authorization: Bearer <key>` or `x-api-key: <key>` |
+
+If a stored key cannot be read at startup, the routes it protects return 503 until you set it again; AM never falls back to open access. Changing either key restarts the MCP server, so connected MCP clients must reconnect.
 
 See [complete request examples](docs/llm-compatibility.md#request-examples).
 
@@ -214,40 +270,59 @@ Set `ANTHROPIC_API_KEY` in the chosen settings file's `env` section and remove `
 
 ### Remote Access
 
-The HTTP server listens on a wildcard address. **The LLM key does not protect `/api/v1` task, file, or workspace operations, or the separate MCP server.** Before making either port accessible beyond a trusted local environment, put authenticated access controls in front of it. CORS is not an access-control substitute; AM currently allows cross-origin browser requests. See the [remote demo requirements](examples/demo-site/README.md#remote-access).
+Both servers listen on all interfaces. **Without keys, AM trusts anything that can reach its ports**, including LAN peers. Set an Admin API Key before exposing either port beyond your machine.
+
+To reach AM from another machine with VS Code port forwarding, forward ports `23333` and `23334` and keep the Ports-panel protocol at **HTTP**: AM serves plain HTTP and the tunnel supplies HTTPS. A **public** tunnel lets anyone reach AM, so the keys are the only protection. A **private** tunnel requires a dev tunnels sign-in that CLI clients cannot complete without extra tokens.
+
+### Browser Origins
+
+Requests that carry an `Origin` header (browsers) are rejected with 403 unless the origin is allowed. CLIs and SDKs send no `Origin` and are unaffected. To allow a web app, add its exact origin (`scheme://host[:port]`, such as `http://localhost:5173` or `https://xxxx.devtunnels.ms`) to:
+
+- `agent-maestro.proxyServerCorsOrigins` for the API server.
+- `agent-maestro.mcpServerCorsOrigins` for the MCP server.
+
+Changes apply without a restart. `*` allows any origin; combine it with keys, because AM logs a warning when `*` is used without any key. Origin checks stop drive-by web pages but are not authentication, and they do not cover DNS rebinding when no key is set. See the [remote demo requirements](examples/demo-site/README.md#remote-access).
 
 ## API and Commands
 
 The default HTTP origin is `http://127.0.0.1:23333`. Inspect the running instance's [`/openapi.json`](http://127.0.0.1:23333/openapi.json) for routes and schemas; use the compatibility guides for supported protocol behavior and limits.
 
-| Interface               | Paths                                                                                               | Reference                                                      |
-| ----------------------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| Anthropic               | `/api/anthropic/v1/messages`, `/api/anthropic/v1/messages/count_tokens`, `/api/anthropic/v1/models` | [LLM compatibility](docs/llm-compatibility.md#endpoints)       |
-| OpenAI                  | `/api/openai/v1/chat/completions`, `/api/openai/v1/responses`                                       | [Responses compatibility](docs/openai-responses-api-design.md) |
-| Gemini                  | `/api/gemini/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`       | [LLM compatibility](docs/llm-compatibility.md#endpoints)       |
-| Codex standalone search | `/api/openai/v1/alpha/search`                                                                       | [Search compatibility](docs/llm-compatibility.md#web-search)   |
-| Roo and Cline           | `/api/v1/roo/*`, `/api/v1/cline/task`                                                               | [Roo HTTP/SSE](docs/roo-routes-events.md)                      |
-| Model discovery         | `/api/v1/lm/chatModels`, `/api/v1/lm/tools`                                                         | Running OpenAPI document                                       |
+| Interface               | Paths                                                                                                                      | Reference                                                                                                                |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Anthropic               | `/api/anthropic/v1/messages`, `/api/anthropic/v1/messages/count_tokens`, `/api/anthropic/v1/models`                        | [LLM compatibility](docs/llm-compatibility.md#endpoints)                                                                 |
+| OpenAI                  | `/api/openai/v1/models`, `/api/openai/v1/models/{model_id}`, `/api/openai/v1/chat/completions`, `/api/openai/v1/responses` | [LLM compatibility](docs/llm-compatibility.md#endpoints), [Responses compatibility](docs/openai-responses-api-design.md) |
+| Gemini                  | `/api/gemini/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`                              | [LLM compatibility](docs/llm-compatibility.md#endpoints)                                                                 |
+| Codex standalone search | `/api/openai/v1/alpha/search`                                                                                              | [Search compatibility](docs/llm-compatibility.md#web-search)                                                             |
+| Roo and Cline           | `/api/v1/roo/*`, `/api/v1/cline/task`                                                                                      | [Roo HTTP/SSE](docs/roo-routes-events.md)                                                                                |
+| Model discovery         | `/api/v1/lm/chatModels`, `/api/v1/lm/tools`                                                                                | Running OpenAPI document                                                                                                 |
 
 Use these Command Palette actions to manage the extension:
 
 - **Agent Maestro: Start API Server**, **Stop API Server**, **Restart API Server**, **Get API Server Status**.
 - **Agent Maestro: Start MCP Server**, **Stop MCP Server**, **Get MCP Server Status**, **Install MCP Configuration**.
 - **Agent Maestro: Get Extensions Status**.
+- **Agent Maestro: Set LLM API Key** and **Set Admin API Key** to configure server authentication; see [Access and Authentication](#access-and-authentication).
 - **Agent Maestro: Set Exa API Key** to configure or clear an optional search-provider key.
+- **Agent Maestro: Configure Copilot Prompt Cache** to choose **Implicit** (`false`, recommended for AM) or **Explicit** (`true`, uses prompt cache breakpoints). Startup cache warnings use a modal dialog; settings change only after confirmation. Successfully applying implicit mode resets the reminder, so a later mode change can trigger a new warning.
 
 ## Troubleshooting and Diagnostics
 
-| Symptom                                       | First check                                                                                                                                                                      |
-| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Connection refused                            | Keep the VS Code window open; check **Get API Server Status** and the client's configured port.                                                                                  |
-| No models in the setup picker                 | Check Copilot sign-in, model access, and model-discovery messages in AM Output.                                                                                                  |
-| HTTP 401                                      | Match the server key and provider-specific header; see the Claude Code authentication note above.                                                                                |
-| Client answers but AM has no matching request | Start a new client session and inspect its active provider/base URL and project/environment overrides.                                                                           |
-| MCP unavailable with Kilo                     | Select Kilo as the default Roo extension and reload; check the generated MCP URL for custom ports.                                                                               |
-| GPT requests always show `cache_read: 0`      | On VS Code 1.139, upgrade to 1.140 or set `github.copilot.chat.responsesApi.promptCacheBreakpoint.enabled` to `false`; see [GPT prompt cache](docs/copilot-gpt-prompt-cache.md). |
+| Symptom                                       | First check                                                                                                              |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Connection refused                            | Keep the VS Code window open; check **Get API Server Status** and the client's configured port.                          |
+| No models in the setup picker                 | Check Copilot sign-in, model access, and model-discovery messages in AM Output.                                          |
+| HTTP 401                                      | Match the server key and provider-specific header; see the Claude Code authentication note above.                        |
+| HTTP 403 from a browser app                   | Add the app's exact origin to `agent-maestro.proxyServerCorsOrigins` or `mcpServerCorsOrigins`.                          |
+| HTTP 403 on `/api/v1` or MCP                  | Only the LLM key is set; run **Set Admin API Key** and send that key.                                                    |
+| Client answers but AM has no matching request | Start a new client session and inspect its active provider/base URL and project/environment overrides.                   |
+| MCP unavailable with Kilo                     | Select Kilo as the default Roo extension and reload; check the generated MCP URL for custom ports.                       |
+| GPT requests always show `cache_read: 0`      | Run **Configure Copilot Prompt Cache** and choose **Implicit** (`false`, recommended for AM); see the explanation below. |
 
 Start with the **Agent Maestro** Output channel. Supported LLM request failures also append diagnostics to a timestamped `*-debug.log` in the first workspace folder when file logging succeeds; the error response includes the path when available.
+
+**GPT-5.6 / GPT-6 cache misses:** Copilot experiments can enable explicit prompt caching even if you have never configured it. AM's LM API requests do not carry the required cache breakpoints, so supported models can repeatedly report `cache_read: 0` despite sharing a long prefix after warm-up, increasing token costs.
+
+In **the VS Code window running AM**, open the Command Palette (`Ctrl+Shift+P` on Windows/Linux, `Cmd+Shift+P` on macOS), run **Agent Maestro: Configure Copilot Prompt Cache**, and choose **Implicit** (`false`, recommended for AM), the first option. This saves User settings and clears the current Workspace override after confirmation. It also affects native Copilot Chat and other windows using those User settings; other workspaces' overrides remain unchanged. New requests use the updated mode without a reload. See [GPT prompt cache](docs/copilot-gpt-prompt-cache.md) for details and other causes of zero cache hits.
 
 **Review every log before sharing it.** Known Anthropic message fields are redacted in diagnostic files, but system prompts, tool definitions, unknown fields, and error details can remain. Raw OpenAI/Gemini request bodies are not redacted. Debug-level Output logs are a separate channel and can contain request or response content. See the [logging scope](docs/llm-compatibility.md#diagnostic-logs).
 

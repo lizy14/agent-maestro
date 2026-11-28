@@ -4,15 +4,16 @@ import { streamSSE } from "hono/streaming";
 import OpenAI from "openai";
 import * as vscode from "vscode";
 
+import { sendTrackedRequest } from "../../../usage/tracker";
 import {
   getChatModelClient,
   getCopilotModelConfiguration,
-  withCopilotConfiguration,
   withCopilotConversationId,
 } from "../../../utils/chatModels";
 import { logger } from "../../../utils/logger";
 import { CommonResponseError } from "../../schemas/openai";
 import { handleErrorWithLogging } from "../../utils/errorDiagnostics";
+import { sendLanguageModelRequest } from "../../utils/languageModelRequest";
 import {
   LanguageModelClientDisconnectedError,
   LanguageModelRequestLifecycle,
@@ -151,15 +152,29 @@ export function registerOpenaiChatRoutes(
       const copilotConfiguration = getCopilotModelConfiguration({
         reasoningEffort,
       });
+      if (typeof modelId !== "string" || !modelId) {
+        return c.json(
+          {
+            error: {
+              type: "invalid_request_error",
+              message: "model is required",
+              param: "model",
+              code: "missing_required_parameter",
+            },
+          },
+          400,
+        );
+      }
       requestedModelId = modelId;
 
       // 1. Get chat model client
-      const { client, error: clientError } =
+      const { client: initialClient, error: clientError } =
         await resolveChatModelClient(modelId);
 
       if (clientError) {
         return c.json(clientError, 404);
       }
+      let client = initialClient!;
 
       logger.debug("/v1/chat/completions payload:");
       logger.debug(JSON.stringify(requestBody, null, 2));
@@ -194,17 +209,16 @@ export function registerOpenaiChatRoutes(
       };
 
       // 4. Send request to VSCode LM API
-      const response = await requestLifecycle.waitFor(
-        client.sendRequest(
-          vsCodeLmMessages,
-          withCopilotConfiguration(
-            client,
-            lmRequestOptions,
-            copilotConfiguration,
-          ),
-          cancellationToken,
-        ),
-      );
+      const sent = await sendLanguageModelRequest({
+        client,
+        messages: vsCodeLmMessages,
+        options: lmRequestOptions,
+        copilotConfiguration,
+        lifecycle: requestLifecycle,
+        resolve: resolveChatModelClient,
+      });
+      const response = sent.response;
+      client = sent.client;
 
       // 5. Handle non-streaming response
       if (!stream) {
@@ -258,7 +272,7 @@ export function registerOpenaiChatRoutes(
           id: `AM-${Date.now()}`,
           object: "chat.completion",
           created: Math.floor(Date.now() / 1000),
-          model: modelId,
+          model: client.id,
           choices: [
             {
               index: 0,
@@ -297,7 +311,7 @@ export function registerOpenaiChatRoutes(
             id: chatCompletionId,
             object: "chat.completion.chunk",
             created,
-            model: modelId,
+            model: client.id,
             choices: [
               {
                 index: 0,
@@ -336,7 +350,7 @@ export function registerOpenaiChatRoutes(
                 id: chatCompletionId,
                 object: "chat.completion.chunk",
                 created,
-                model: modelId,
+                model: client.id,
                 choices: [
                   {
                     index: 0,
@@ -356,7 +370,7 @@ export function registerOpenaiChatRoutes(
                 id: chatCompletionId,
                 object: "chat.completion.chunk",
                 created,
-                model: modelId,
+                model: client.id,
                 choices: [
                   {
                     index: 0,
@@ -413,7 +427,7 @@ export function registerOpenaiChatRoutes(
             id: chatCompletionId,
             object: "chat.completion.chunk",
             created,
-            model: modelId,
+            model: client.id,
             choices: [
               {
                 index: 0,

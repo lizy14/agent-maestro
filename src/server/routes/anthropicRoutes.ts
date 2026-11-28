@@ -4,6 +4,7 @@ import { Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import * as vscode from "vscode";
 
+import { sendTrackedRequest } from "../../usage/tracker";
 import {
   chatModelsCache,
   getChatModelClient,
@@ -28,6 +29,7 @@ import {
 } from "../utils/anthropicWebSearch";
 import { handleErrorWithLogging } from "../utils/errorDiagnostics";
 import { isResponseTooLongError } from "../utils/languageModelErrors";
+import { sendLanguageModelRequest } from "../utils/languageModelRequest";
 import {
   LANGUAGE_MODEL_REQUEST_TIMEOUT_MS,
   LanguageModelClientDisconnectedError,
@@ -206,7 +208,7 @@ const modelsRoute = createRoute({
   tags: ["Anthropic API"],
   summary: "List Anthropic-compatible models",
   description:
-    "List Claude models available through VS Code Language Models using an Anthropic-compatible response shape.",
+    "List all models available through VS Code Language Models using an Anthropic-compatible response shape.",
   responses: {
     200: {
       content: {
@@ -238,7 +240,7 @@ const modelRoute = createRoute({
   tags: ["Anthropic API"],
   summary: "Retrieve an Anthropic-compatible model",
   description:
-    "Retrieve one Claude model available through VS Code Language Models using an Anthropic-compatible response shape.",
+    "Retrieve one model available through VS Code Language Models using an Anthropic-compatible response shape.",
   request: {
     params: z.object({
       model_id: z.string().describe("Model identifier"),
@@ -376,6 +378,18 @@ export function registerAnthropicRoutes(
         output_config,
         ...msgCreateParams
       } = requestBody;
+      if (typeof model !== "string" || !model) {
+        return c.json(
+          {
+            type: "error",
+            error: {
+              type: "invalid_request_error",
+              message: "model: Field required",
+            },
+          },
+          400,
+        );
+      }
       const preparedTools = prepareAnthropicTools({
         tools,
         toolChoice: tool_choice,
@@ -440,7 +454,7 @@ export function registerAnthropicRoutes(
           lifecycle: requestLifecycle,
           maxTokens: requestBody.max_tokens,
           messages: vsCodeLmMessages,
-          model,
+          model: client.id,
           preparedTools,
           provider: options.webSearchProvider!,
           providerTimeoutMs,
@@ -450,13 +464,16 @@ export function registerAnthropicRoutes(
       }
 
       // 5. Send request to the VS Code LM API
-      const response = await requestLifecycle.waitFor(
-        client.sendRequest(
-          vsCodeLmMessages,
-          configuredRequestOptions,
-          cancellationToken,
-        ),
-      );
+      const sent = await sendLanguageModelRequest({
+        client,
+        messages: vsCodeLmMessages,
+        options: lmRequestOptions,
+        copilotConfiguration,
+        lifecycle: requestLifecycle,
+        resolve: resolveChatModelClient,
+      });
+      const response = sent.response;
+      client = sent.client;
 
       const getFallbackUsage = async (
         accumulatedText: string,
@@ -531,7 +548,7 @@ export function registerAnthropicRoutes(
           id: `msg_${Date.now()}`,
           type: "message",
           role: "assistant",
-          model,
+          model: client.id,
           container: null,
           content,
           stop_details: null,
@@ -586,7 +603,7 @@ export function registerAnthropicRoutes(
               id: `msg_${Date.now()}`,
               type: "message",
               role: "assistant",
-              model,
+              model: client.id,
               container: null,
               content: [],
               stop_details: null,
@@ -870,6 +887,18 @@ export function registerAnthropicRoutes(
     try {
       const requestBody =
         (await c.req.json()) as Anthropic.Messages.MessageCreateParams;
+      if (typeof requestBody.model !== "string" || !requestBody.model) {
+        return c.json(
+          {
+            type: "error",
+            error: {
+              type: "invalid_request_error",
+              message: "model: Field required",
+            },
+          },
+          400,
+        );
+      }
       const { client, error: clientError } = await resolveChatModelClient(
         requestBody.model,
       );

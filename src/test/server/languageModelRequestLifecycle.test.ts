@@ -15,6 +15,7 @@ import {
 suite("LanguageModelRequestLifecycle Test Suite", () => {
   const createStalledModel = (
     onCancellation: () => void,
+    onStart: () => void = () => {},
   ): vscode.LanguageModelChat =>
     ({
       id: "claude-opus-test",
@@ -28,6 +29,7 @@ suite("LanguageModelRequestLifecycle Test Suite", () => {
         supportsToolCalling: true,
       },
       sendRequest: async (_messages, _options, token) => {
+        onStart();
         if (token?.isCancellationRequested) {
           onCancellation();
         } else {
@@ -256,12 +258,16 @@ suite("LanguageModelRequestLifecycle Test Suite", () => {
 
   test("propagates a client disconnect through the Anthropic route", async () => {
     let cancellationObserved = false;
-    const app = createAnthropicTestApp(
-      createStalledModel(() => {
-        cancellationObserved = true;
-      }),
-    );
     const clientAbortController = new AbortController();
+    const app = createAnthropicTestApp(
+      createStalledModel(
+        () => {
+          cancellationObserved = true;
+        },
+        // Disconnect once the model request is running.
+        () => clientAbortController.abort(),
+      ),
+    );
 
     const responsePromise = app.request("/v1/messages", {
       method: "POST",
@@ -273,7 +279,6 @@ suite("LanguageModelRequestLifecycle Test Suite", () => {
       }),
       signal: clientAbortController.signal,
     });
-    clientAbortController.abort();
 
     const response = await responsePromise;
     assert.strictEqual(response.status, 499);
@@ -335,12 +340,16 @@ suite("LanguageModelRequestLifecycle Test Suite", () => {
 
   test("propagates a client disconnect through Chat Completions", async () => {
     let cancellationObserved = false;
-    const app = createOpenaiChatTestApp(
-      createStalledModel(() => {
-        cancellationObserved = true;
-      }),
-    );
     const clientAbortController = new AbortController();
+    const app = createOpenaiChatTestApp(
+      createStalledModel(
+        () => {
+          cancellationObserved = true;
+        },
+        // Disconnect once the model request is running.
+        () => clientAbortController.abort(),
+      ),
+    );
 
     const responsePromise = app.request("/v1/chat/completions", {
       method: "POST",
@@ -351,7 +360,6 @@ suite("LanguageModelRequestLifecycle Test Suite", () => {
       }),
       signal: clientAbortController.signal,
     });
-    clientAbortController.abort();
 
     const response = await responsePromise;
     assert.strictEqual(response.status, 499);
@@ -383,7 +391,7 @@ suite("LanguageModelRequestLifecycle Test Suite", () => {
     assert.strictEqual(cancellationObserved, true);
   });
 
-  test("passes tool-output images to Responses models as DataPart", async () => {
+  test("promotes tool-output images to user content for Responses models", async () => {
     let capturedMessages: readonly vscode.LanguageModelChatMessage[] = [];
     const model = {
       id: "gpt-5.6-test",
@@ -441,10 +449,22 @@ suite("LanguageModelRequestLifecycle Test Suite", () => {
     });
 
     assert.strictEqual(response.status, 200);
-    assert.strictEqual(capturedMessages.length, 2);
-    const toolResult = capturedMessages[1].content[0] as any;
-    assert.ok(toolResult.content[0] instanceof vscode.LanguageModelTextPart);
-    assert.ok(toolResult.content[1] instanceof vscode.LanguageModelDataPart);
+    // The tool result keeps its text; the image is promoted to the following
+    // user message, where VS Code resizes it (tool-result images are not).
+    assert.strictEqual(capturedMessages.length, 3);
+    const toolResult = capturedMessages[1]
+      .content[0] as vscode.LanguageModelToolResultPart;
+    assert.ok(toolResult instanceof vscode.LanguageModelToolResultPart);
+    assert.ok(
+      toolResult.content.every(
+        (p) => p instanceof vscode.LanguageModelTextPart,
+      ),
+    );
+    assert.ok(
+      capturedMessages[2].content.some(
+        (p) => p instanceof vscode.LanguageModelDataPart,
+      ),
+    );
   });
 
   test("recovers invalid tool IDs before both routes call the model", async () => {
@@ -749,12 +769,16 @@ suite("LanguageModelRequestLifecycle Test Suite", () => {
 
   test("propagates a client disconnect through Responses", async () => {
     let cancellationObserved = false;
-    const app = createOpenaiResponsesTestApp(
-      createStalledModel(() => {
-        cancellationObserved = true;
-      }),
-    );
     const clientAbortController = new AbortController();
+    const app = createOpenaiResponsesTestApp(
+      createStalledModel(
+        () => {
+          cancellationObserved = true;
+        },
+        // Disconnect once the model request is running.
+        () => clientAbortController.abort(),
+      ),
+    );
 
     const responsePromise = app.request("/v1/responses", {
       method: "POST",
@@ -765,7 +789,6 @@ suite("LanguageModelRequestLifecycle Test Suite", () => {
       }),
       signal: clientAbortController.signal,
     });
-    clientAbortController.abort();
 
     const response = await responsePromise;
     assert.strictEqual(response.status, 499);

@@ -20,11 +20,6 @@ import {
   ensureClaudeOnboardingComplete,
 } from "../utils/claude";
 import {
-  createClaudeDesktopGatewayConfig,
-  getClaudeDesktopConfigDirectory,
-  updateClaudeDesktopMetadata,
-} from "../utils/claudeDesktop";
-import {
   DshConfigFormat,
   DshModelConfig,
   createDshManagedBlock,
@@ -32,12 +27,24 @@ import {
   getDshSettingsPath,
   updateDshSettingsContent,
 } from "../utils/dshSettings";
-import { logger } from "../utils/logger";
+import {
+  createClaudeDesktopGatewayConfig,
+  getClaudeDesktopConfigDirectory,
+  updateClaudeDesktopMetadata,
+} from "../utils/claudeDesktop";
+import {
+  GROK_BUILD_MODEL_KEY,
+  GROK_BUILD_PLACEHOLDER_API_KEY,
+  type GrokBuildConfig,
+  buildGrokBuildConfig,
+  getGrokBuildConfigPath,
+} from "../utils/grokBuildConfig";
 import {
   modelToDshConfig,
   rememberCatalogTargets,
 } from "../utils/modelCatalogs";
 import { modelDisplayName, modelRouteId } from "../utils/modelIdentity";
+import { logger } from "../utils/logger";
 import { updateEnvFile } from "../utils/updateEnvFile";
 import { createCommandHandler } from "./commandHandler";
 
@@ -52,6 +59,24 @@ function withAgentMaestroSuffix(name?: string): string | undefined {
   return name.endsWith(AGENT_MAESTRO_NAME_SUFFIX)
     ? name
     : `${name}${AGENT_MAESTRO_NAME_SUFFIX}`;
+}
+
+function writeGrokBuildConfig(
+  configPath: string,
+  contents: string,
+  restrictToOwner: boolean,
+): void {
+  const flags =
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC;
+  const fd = fs.openSync(configPath, flags, restrictToOwner ? 0o600 : 0o644);
+  try {
+    if (restrictToOwner) {
+      fs.fchmodSync(fd, 0o600);
+    }
+    fs.writeFileSync(fd, contents);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function registerConfiguratorCommands(
@@ -162,6 +187,38 @@ export function registerConfiguratorCommands(
           return;
         }
 
+        const currentAutoModeModel: string | undefined =
+          existingSettings?.env?.CLAUDE_CODE_AUTO_MODE_MODEL;
+        const selectedAutoModeModel = await vscode.window.showQuickPick(
+          [
+            ...(currentAutoModeModel
+              ? [
+                  {
+                    label: "Keep current",
+                    description: currentAutoModeModel,
+                    modelId: currentAutoModeModel,
+                  },
+                ]
+              : []),
+            {
+              label: "Skip",
+              description: "Let Claude Code choose the auto mode model",
+              modelId: undefined,
+            },
+            ...modelOptions,
+          ],
+          {
+            title:
+              "Select auto mode classifier model (CLAUDE_CODE_AUTO_MODE_MODEL, optional)",
+            placeHolder:
+              "Model used by the client-side auto mode classifier (Claude Code 2.1.301+)",
+          },
+        );
+
+        if (!selectedAutoModeModel) {
+          return;
+        }
+
         // Preserve existing auth token if it has a meaningful value
         const currentToken = existingSettings?.env?.ANTHROPIC_AUTH_TOKEN;
         const authToken = currentToken
@@ -172,6 +229,7 @@ export function registerConfiguratorCommands(
         const existingEnv = { ...existingSettings?.env };
         // Remove the deprecated Claude Code small-fast override when rewriting settings.
         delete existingEnv.ANTHROPIC_SMALL_FAST_MODEL;
+        delete existingEnv.CLAUDE_CODE_AUTO_MODE_MODEL;
         const autoCompactWindow = selectedDefaultModel.maxInputTokens
           ? String(selectedDefaultModel.maxInputTokens)
           : undefined;
@@ -187,6 +245,11 @@ export function registerConfiguratorCommands(
               selectedDefaultModel.modelId,
               selectedDefaultModel.maxInputTokens,
             ),
+            ...(selectedAutoModeModel.modelId
+              ? { CLAUDE_CODE_AUTO_MODE_MODEL: selectedAutoModeModel.modelId }
+              : {}),
+            // The proxy cannot forward the server-side classifier's safeguards field, so keep auto mode classifier requests on the client.
+            CLAUDE_CODE_AUTO_MODE_SERVER: "0",
             ...(autoCompactWindow
               ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: autoCompactWindow }
               : {}),
@@ -443,6 +506,106 @@ export function registerConfiguratorCommands(
           await vscode.commands.executeCommand("workbench.action.reloadWindow");
         }
       }, "Failed to configure Codex settings"),
+    ),
+
+    vscode.commands.registerCommand(
+      "agent-maestro.configureGrokBuild",
+      createCommandHandler(async () => {
+        const grokConfigPath = getGrokBuildConfigPath();
+
+        let existingConfig: GrokBuildConfig = {};
+        let fileExists = false;
+
+        try {
+          fs.accessSync(grokConfigPath);
+          fileExists = true;
+
+          try {
+            existingConfig = parse(
+              fs.readFileSync(grokConfigPath, "utf-8"),
+            ) as GrokBuildConfig;
+          } catch (error) {
+            logger.warn(
+              `Failed to parse existing Grok Build config: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            vscode.window.showErrorMessage(
+              `Grok Build config at ${grokConfigPath} could not be parsed. Fix the file before configuring Agent Maestro so existing settings are preserved.`,
+            );
+            return;
+          }
+
+          const shouldOverride = await vscode.window.showQuickPick(
+            ["Yes", "No"],
+            {
+              title: "Grok Build Configuration Found",
+              placeHolder:
+                "Config file already exists. Do you want to update it?",
+            },
+          );
+
+          if (shouldOverride !== "Yes") {
+            return;
+          }
+        } catch (error) {
+          // File doesn't exist, continue with creation
+        }
+
+        const modelOptions = await getChatModelsQuickPickItems({
+          priorityFamily: "grok",
+        });
+
+        if (modelOptions.length === 0) {
+          vscode.window.showErrorMessage(
+            "No chat models are currently available from the VS Code Language Model API.",
+          );
+          return;
+        }
+
+        const selectedModel = await vscode.window.showQuickPick(modelOptions, {
+          title: "Select model",
+          placeHolder: "Choose which model to use with Grok Build",
+        });
+
+        if (!selectedModel?.modelId) {
+          return;
+        }
+
+        const proxyPort = proxy.getStatus().port;
+        const updatedConfig = buildGrokBuildConfig({
+          existingConfig,
+          modelId: selectedModel.modelId,
+          baseUrl: `http://${LOOPBACK_HOST}:${proxyPort}/api/openai/v1`,
+          contextWindow: selectedModel.maxInputTokens ?? undefined,
+          configuredApiKey: proxy.getLlmApiKey(),
+        });
+
+        const grokDir = path.dirname(grokConfigPath);
+
+        try {
+          fs.mkdirSync(grokDir, { recursive: true });
+        } catch (error) {
+          // Directory might already exist, ignore error
+        }
+
+        const writtenApiKey =
+          updatedConfig.model?.[GROK_BUILD_MODEL_KEY]?.api_key;
+        const restrictsConfigFile =
+          typeof writtenApiKey === "string" &&
+          writtenApiKey !== GROK_BUILD_PLACEHOLDER_API_KEY;
+        writeGrokBuildConfig(
+          grokConfigPath,
+          stringify(updatedConfig),
+          restrictsConfigFile,
+        );
+
+        vscode.window.showInformationMessage(
+          `Grok Build configuration ${fileExists ? "updated" : "created"} successfully! Start a new Grok Build session to use the Agent Maestro model.`,
+        );
+
+        logger.info(
+          `Grok Build configuration ${fileExists ? "updated" : "created"}: ${grokConfigPath}`,
+        );
+      }, "Failed to configure Grok Build settings"),
     ),
 
     vscode.commands.registerCommand(
@@ -785,6 +948,7 @@ export function registerConfiguratorCommands(
         logger.info(`Gemini CLI settings.json created: ${settingsJsonPath}`);
       }, "Failed to configure Gemini CLI settings"),
     ),
+  ];
 
     vscode.commands.registerCommand(
       "agent-maestro.configureWorkBuddy",
@@ -990,7 +1154,5 @@ export function registerConfiguratorCommands(
         );
       }, "Failed to configure CodeBuddy / WorkBuddy settings"),
     ),
-  ];
-
   context.subscriptions.push(...disposables);
 }

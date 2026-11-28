@@ -2,7 +2,7 @@
 
 Current-checkout reference, reviewed on 2026-09-05. This describes Agent Maestro's implementation, not full upstream API parity. Consult the [changelog](../CHANGELOG.md) and pending [changesets](../.changeset/) to distinguish released features from source changes.
 
-For installation, client setup, ports, and authentication scope, start with the [README](../README.md). Only Copilot-vendor models are currently eligible for generation; client model IDs use exact/fuzzy matching followed by the configured or automatic fallback.
+For installation, client setup, ports, and authentication scope, start with the [README](../README.md). Only Copilot-vendor models are currently eligible for generation; client model IDs use exact/fuzzy matching followed by the configured or automatic fallback. Responses report the resolved model ID (`model`, or Gemini `modelVersion`), which can differ from the requested ID.
 
 ## Endpoints
 
@@ -12,15 +12,18 @@ All paths below are relative to `http://127.0.0.1:23333` by default.
 | ------------------- | ---------------------------------------------------------------------------- | ----------------------------------------- |
 | Anthropic           | `POST /api/anthropic/v1/messages`                                            | Text/tool generation, optionally streamed |
 | Anthropic           | `POST /api/anthropic/v1/messages/count_tokens`                               | Local token estimate                      |
-| Anthropic           | `GET /api/anthropic/v1/models` and `GET /api/anthropic/v1/models/{model_id}` | Model metadata for compatible clients     |
+| Anthropic           | `GET /api/anthropic/v1/models` and `GET /api/anthropic/v1/models/{model_id}` | All available models, not only Claude     |
 | OpenAI Chat         | `POST /api/openai/v1/chat/completions`                                       | Chat and client-tool generation           |
 | OpenAI Responses    | `POST /api/openai/v1/responses`                                              | Responses items and streaming events      |
+| OpenAI Models       | `GET /api/openai/v1/models` and `GET /api/openai/v1/models/{model_id}`       | Proxy-eligible models, exact retrieval    |
 | Gemini              | `POST /api/gemini/v1beta/models/{model}:generateContent`                     | Non-streaming generation                  |
 | Gemini              | `POST /api/gemini/v1beta/models/{model}:streamGenerateContent`               | Streaming generation                      |
 | Gemini              | `POST /api/gemini/v1beta/models/{model}:countTokens`                         | Local token estimate                      |
 | Codex compatibility | `POST /api/openai/v1/alpha/search`                                           | Experimental standalone web search        |
 
 The running [`/openapi.json`](http://127.0.0.1:23333/openapi.json) lists routes. Some LLM bodies deliberately use permissive schemas; the support rules below and the [Responses reference](openai-responses-api-design.md) describe limits that a generic schema does not capture.
+
+`GET /api/openai/v1/models` and `GET /api/openai/v1/models/{model_id}` list and retrieve proxy-eligible Copilot models (`owned_by: "copilot"`). Single-model retrieval requires an exact ID and returns HTTP 404 when unavailable; discovery failures return HTTP 500 rather than an empty list. VS Code does not expose model creation timestamps, so `created` is `0`; clients that sort by `created` or filter out zero timestamps may treat all models as tied or hide them.
 
 ## Request Examples
 
@@ -69,6 +72,7 @@ The proxy converts messages to VS Code LM parts. It does not execute ordinary cl
 - Text and supported base64 image inputs become text/data parts. URL-only images and unsupported content may become textual metadata rather than fetched content. Anthropic document blocks are skipped; OpenAI `input_file` is serialized as JSON. Do not assume these fallbacks provide the model with the referenced file.
 - Anthropic client tools with `input_schema` remain client tools, including tools named `WebSearch` or `web_search`. Unsupported server tools are filtered; unsupported web-search versions/options are rejected.
 - Chat supports function and custom call histories. Responses additionally supports custom/namespace declarations and Codex collaboration items; see its [support table](openai-responses-api-design.md#supported-rejected-and-ignored-inputs).
+- Responses supports `tool_search` with `execution: "client"` and an object parameter schema; omitted or null execution is treated as client execution. Calls return native `tool_search_call` items in both streaming and non-streaming responses. Clients execute discovery and return matching `tool_search_output` items; only results with a preceding search call expose tools on the next request. Malformed or colliding discovered declarations are skipped with a warning instead of blocking subsequent turns; request-level conflicts remain errors. Call/result history remains paired. The search tool is registered with the VS Code LM API as `agent_maestro_tool_search` because Copilot's Responses path (GPT models) strips LM tools named `tool_search`; clients still see native `tool_search` items. While client search is declared, `agent_maestro_tool_search` is a reserved tool name: declaring another tool with it returns HTTP 400, and discovered tools with it are skipped with a warning. AM does not search or execute MCP tools itself. Explicit server-executed search is rejected.
 - Gemini IDs may be omitted. Explicit result IDs are matched first, then same-name ID-less results use FIFO within the current tool-call turn. They cannot consume future calls.
 
 Complete inbound snapshots are normalized before dispatch. Calls without results become short execution-status-unknown notes; orphaned results retain ordinary context. Identical same-turn duplicates are merged, while conflicting calls/results remain conflict context. Complete pairs across turns survive with unique upstream IDs when needed. Wrong-role Anthropic tool blocks also become context; results retain supported media and error status.
@@ -132,6 +136,10 @@ Use the model selected by the configurator. `click`, image search, screenshots, 
 Direct page targets must be public HTTP(S) URLs. Local DNS/address checks are defense in depth, not a guarantee against provider-side SSRF or DNS rebinding: Exa fetches with its own resolver.
 
 Protocol rationale and exact validation rules: [Anthropic search](2026-08-26-anthropic-server-web-search-design.md), [Responses search](2026-08-30-openai-responses-web-search-design.md), [standalone search](2026-08-31-codex-standalone-web-search-design.md).
+
+### Grok Build
+
+**Configure Grok Build Settings** writes an `agent-maestro` model to `~/.grok/config.toml` (or `$GROK_HOME/config.toml`) and selects it with `models.default`. A new entry uses Chat Completions. An existing `api_backend` of `chat_completions`, `responses`, or `messages` is kept, and `base_url` points at the matching proxy prefix. Any other backend is removed. It does not set `supports_backend_search` or `models.web_search`. Grok Build backend search is a server tool the proxy does not serve, and the Chat Completions path does not replace a client search tool the way Codex Responses and standalone search do. Grok Build keeps its own client web search.
 
 ## Diagnostic Logs
 
