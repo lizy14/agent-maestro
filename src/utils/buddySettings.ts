@@ -35,18 +35,17 @@ export function readBuddySettings(filePath: string): BuddySnapshot {
     throw error;
   }
   const settings: unknown = JSON.parse(original);
-  // WorkBuddy initializes ~/.workbuddy/models.json with an empty array before
-  // any model is configured. Treat that placeholder as empty settings while
-  // retaining its exact bytes for backup and concurrent-edit checks.
-  if (
-    !settings ||
-    typeof settings !== "object" ||
-    (Array.isArray(settings) && settings.length > 0)
-  ) {
+  // WorkBuddy rewrites ~/.workbuddy/models.json as a bare model array, both
+  // for its empty placeholder ("[]") and for populated catalogs. Accept both
+  // shapes while retaining the exact bytes for backup and concurrent-edit
+  // checks. Non-array objects keep their original top-level fields.
+  if (!settings || typeof settings !== "object") {
     throw new Error(`Invalid settings object: ${filePath}`);
   }
   const config: BuddySettings = Array.isArray(settings)
-    ? {}
+    ? settings.length > 0
+      ? { models: settings as BuddyModel[] }
+      : {}
     : (settings as BuddySettings);
   if (
     config.models !== undefined &&

@@ -46,6 +46,32 @@ suite("Buddy settings preservation", () => {
     assert.strictEqual(snapshot.original, "[]");
     assert.strictEqual(fs.readFileSync(file, "utf8"), "[]");
   });
+  test("reads WorkBuddy's populated bare-array catalog as models", () => {
+    const file = path.join(directory, "models.json");
+    const raw = JSON.stringify([model("a"), model("b")]);
+    fs.writeFileSync(file, raw);
+    const snapshot = readBuddySettings(file);
+    assert.deepStrictEqual(snapshot.settings, {
+      models: [model("a"), model("b")],
+    });
+    assert.strictEqual(snapshot.original, raw);
+    assert.strictEqual(fs.readFileSync(file, "utf8"), raw);
+  });
+  test("backups a populated bare-array catalog before replacing it", () => {
+    const file = path.join(directory, "models.json");
+    const raw = JSON.stringify([model("a")]);
+    fs.writeFileSync(file, raw);
+    const snapshot = readBuddySettings(file);
+    assert.strictEqual(
+      writeBuddySettings(snapshot, { models: [model("a"), model("b")] }),
+      true,
+    );
+    const backups = fs
+      .readdirSync(directory)
+      .filter((name) => name.startsWith("models.json.") && name.endsWith(".bak"));
+    assert.strictEqual(backups.length, 1);
+    assert.strictEqual(fs.readFileSync(path.join(directory, backups[0]), "utf8"), raw);
+  });
   test("backups the empty-array placeholder before replacing it", () => {
     const file = path.join(directory, "models.json");
     fs.writeFileSync(file, "[]");
